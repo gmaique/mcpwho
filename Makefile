@@ -15,4 +15,4 @@ lint:
 
 # Build output goes to bin/ and demo runs to .demo/; both are git-ignored.
 demo:
-	./examples/demo.sh
+	@./examples/demo.sh

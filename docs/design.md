@@ -39,7 +39,9 @@ SSE responses are copied chunk by chunk with a flush after each write, and a par
 
 The exception is `tools/list` under a restrictive policy. Hiding tools means rewriting the response, so that one stream is forwarded an event at a time. JSON responses are read whole (up to `max_inspect_bytes`) before being sent, because the outcome and the filter both need the complete document.
 
-When a tool list cannot be filtered (too large, compressed, unparseable), the proxy returns an error. Showing an unfiltered list would be the friendlier failure, and the wrong one.
+The filter does not look at the response id: one POST carries one request, so the response on its stream is taken to be the response to it. Matching ids would let a server that re-encodes the id (1.0 as 1) slip its list past the filter.
+
+When a tool list cannot be filtered (too large, compressed, unparseable), the proxy returns an error, or closes the stream if it has already started one. Showing an unfiltered list would be the friendlier failure, and the wrong one.
 
 The HTTP server has no `ReadTimeout` or `WriteTimeout`: both are connection deadlines that would cut long streams. The request body gets its own read deadline, which is cleared before the response starts. The upstream client has a response-header timeout and no overall timeout, for the same reason.
 

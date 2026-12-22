@@ -617,6 +617,59 @@ func TestToolsListIsFilteredSSE(t *testing.T) {
 	}
 }
 
+// The filter must not depend on the upstream echoing the request id byte
+// for byte. A server that answers id 1.0 with id 1, or with the wrong id,
+// would otherwise get its whole tool list through.
+func TestToolsListFilterDoesNotDependOnTheResponseID(t *testing.T) {
+	const tools = `"result":{"tools":[{"name":"echo"},{"name":"delete_record"},{"name":"whoami"}]}`
+	for name, sse := range map[string]bool{"JSON": false, "SSE": true} {
+		for _, responseID := range []string{`1`, `"1"`, `999`, `null`} {
+			t.Run(name+" id "+responseID, func(t *testing.T) {
+				h := newHarness(t, harnessOptions{policy: demoPolicy, upstreamHandler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					reply := `{"jsonrpc":"2.0","id":` + responseID + `,` + tools + `}`
+					if sse {
+						w.Header().Set("Content-Type", "text/event-stream")
+						io.WriteString(w, "data: "+reply+"\n\n")
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					io.WriteString(w, reply)
+				})})
+				resp := h.send(request{
+					token: h.token("support-bot", "alice"), revision: stateless,
+					body: `{"jsonrpc":"2.0","id":1.0,"method":"tools/list"}`,
+				})
+				body, err := io.ReadAll(resp.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(string(body), "delete_record") || strings.Contains(string(body), "whoami") {
+					t.Fatalf("hidden tools leaked: %s", body)
+				}
+				if !strings.Contains(string(body), `"echo"`) {
+					t.Fatalf("the permitted tool is missing: %s", body)
+				}
+				if rec := h.lastRecord(); rec.ToolsHidden != 2 || rec.Outcome != audit.OutcomeOK {
+					t.Errorf("record = %+v", rec)
+				}
+			})
+		}
+	}
+}
+
+// Nor may the outcome: a client must not be able to pick an id that makes
+// an error land in the log as something vaguer.
+func TestOutcomeDoesNotDependOnTheResponseID(t *testing.T) {
+	h := newHarness(t, harnessOptions{policy: allowAll, upstreamHandler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[]}}`)
+	})})
+	h.send(request{token: h.token("a", "u"), revision: stateless, body: `{"jsonrpc":"2.0","id":1.0,"method":"tools/call","params":{"name":"fail"}}`})
+	if rec := h.lastRecord(); rec.Outcome != audit.OutcomeToolError {
+		t.Errorf("outcome = %s, want tool_error", rec.Outcome)
+	}
+}
+
 func TestToolsListFailsClosedWhenItCannotBeInspected(t *testing.T) {
 	h := newHarness(t, harnessOptions{policy: demoPolicy, maxInspectBytes: 64})
 	resp := h.send(request{token: h.token("support-bot", "alice"), revision: stateless, body: listBody})

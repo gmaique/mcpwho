@@ -60,19 +60,29 @@ func TestParseRoundTrip(t *testing.T) {
 	}
 }
 
-func TestParseRejectsBrokenKeys(t *testing.T) {
-	tests := map[string]string{
-		"not json":          `{`,
-		"small rsa modulus": `{"keys":[{"kty":"RSA","kid":"a","n":"AQAB","e":"AQAB"}]}`,
-		"point off curve":   `{"keys":[{"kty":"EC","kid":"a","crv":"P-256","x":"AQ","y":"AQ"}]}`,
-		"missing exponent":  `{"keys":[{"kty":"RSA","kid":"a","n":"AQAB"}]}`,
+// One unusable entry must not take the usable ones down with it.
+func TestParseSkipsBrokenKeys(t *testing.T) {
+	good, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	goodJWK, _ := json.Marshal(mustJWK(t, "good", &good.PublicKey))
+	broken := map[string]string{
+		"small rsa modulus": `{"kty":"RSA","kid":"a","n":"AQAB","e":"AQAB"}`,
+		"point off curve":   `{"kty":"EC","kid":"a","crv":"P-256","x":"AQ","y":"AQ"}`,
+		"missing exponent":  `{"kty":"RSA","kid":"a","n":"AQAB"}`,
+		"bad base64":        `{"kty":"EC","kid":"a","crv":"P-256","x":"***","y":"AQ"}`,
 	}
-	for name, doc := range tests {
+	for name, jwk := range broken {
 		t.Run(name, func(t *testing.T) {
-			if _, err := Parse([]byte(doc)); err == nil {
-				t.Fatal("expected an error")
+			keys, err := Parse([]byte(`{"keys":[` + jwk + `,` + string(goodJWK) + `]}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(keys) != 1 || keys[0].ID != "good" {
+				t.Fatalf("keys = %+v, want only the good one", keys)
 			}
 		})
+	}
+	if _, err := Parse([]byte(`{`)); err == nil {
+		t.Fatal("a document that is not JSON must be an error")
 	}
 }
 
@@ -187,6 +197,69 @@ func TestRemoteKeepsServingCachedKeysWhenProviderIsDown(t *testing.T) {
 	clock.Advance(time.Hour)
 	if _, err := remote.Lookup(context.Background(), "k1"); err != nil {
 		t.Fatalf("cached key must survive a failed refresh: %v", err)
+	}
+}
+
+// With the provider down and the cache expired, lookups keep being answered
+// from memory and only one fetch per interval is attempted.
+func TestRemoteDoesNotRefetchOnEveryLookupWhenStale(t *testing.T) {
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	var down atomic.Bool
+	var fetches atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fetches.Add(1)
+		if down.Load() {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(Set{Keys: []JWK{mustJWK(t, "k1", &key.PublicKey)}})
+	}))
+	defer srv.Close()
+
+	clock := &fakeClock{now: time.Unix(1_800_000_000, 0)}
+	remote := NewRemote(srv.URL, RemoteOptions{
+		Client: srv.Client(), CacheTTL: time.Minute, MinRefreshInterval: 30 * time.Second, Now: clock.Now,
+	})
+	ctx := context.Background()
+	if _, err := remote.Lookup(ctx, "k1"); err != nil {
+		t.Fatal(err)
+	}
+	down.Store(true)
+	clock.Advance(time.Hour)
+	for range 20 {
+		if _, err := remote.Lookup(ctx, "k1"); err != nil {
+			t.Fatalf("cached key was not served: %v", err)
+		}
+		_, _ = remote.Lookup(ctx, "unknown")
+	}
+	if got := fetches.Load(); got != 2 {
+		t.Fatalf("fetches = %d, want 2 (the first load and one failed refresh)", got)
+	}
+	clock.Advance(31 * time.Second)
+	_, _ = remote.Lookup(ctx, "k1")
+	if got := fetches.Load(); got != 3 {
+		t.Fatalf("fetches = %d, want 3 after the interval passed", got)
+	}
+}
+
+// A provider that is down at startup is retried once per interval, not once
+// per request.
+func TestRemoteThrottlesTheFirstLoadToo(t *testing.T) {
+	var fetches atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fetches.Add(1)
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	clock := &fakeClock{now: time.Unix(1_800_000_000, 0)}
+	remote := NewRemote(srv.URL, RemoteOptions{Client: srv.Client(), MinRefreshInterval: 30 * time.Second, Now: clock.Now})
+	for range 10 {
+		if _, err := remote.Lookup(context.Background(), "k1"); err == nil || errors.Is(err, ErrKeyNotFound) {
+			t.Fatalf("err = %v, want a keys-unavailable failure", err)
+		}
+	}
+	if got := fetches.Load(); got != 1 {
+		t.Fatalf("fetches = %d, want 1", got)
 	}
 }
 

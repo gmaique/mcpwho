@@ -60,9 +60,8 @@ func TestParse(t *testing.T) {
 				`"traceparent":"00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"}}}`,
 			want: Message{
 				Kind: KindRequest, ID: json.RawMessage("1"), Method: "tools/list",
-				Client:              &ClientInfo{Name: "ide", Version: "2.0"},
-				MetaProtocolVersion: "2026-07-28",
-				TraceParent:         "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+				Client:      &ClientInfo{Name: "ide", Version: "2.0"},
+				TraceParent: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
 			},
 		},
 		{name: "empty", body: ``, code: CodeParseError},
@@ -281,7 +280,6 @@ func TestSSEParserBoundsInspection(t *testing.T) {
 }
 
 func TestReadReply(t *testing.T) {
-	id := json.RawMessage("7")
 	tests := []struct {
 		name      string
 		data      string
@@ -293,15 +291,16 @@ func TestReadReply(t *testing.T) {
 		{name: "result with spaces around id", data: `{"jsonrpc":"2.0","id": 7 ,"result":{}}`, matched: true},
 		{name: "tool error", data: `{"jsonrpc":"2.0","id":7,"result":{"isError":true,"content":[]}}`, matched: true, toolError: true},
 		{name: "rpc error", data: `{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"bad"}}`, matched: true, code: ptr(-32602)},
-		{name: "other id", data: `{"jsonrpc":"2.0","id":8,"result":{}}`},
-		{name: "string id is not the number", data: `{"jsonrpc":"2.0","id":"7","result":{}}`},
+		{name: "id re-encoded by the server still counts", data: `{"jsonrpc":"2.0","id":7.0,"result":{"isError":true}}`, matched: true, toolError: true},
+		{name: "null id on an error", data: `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"bad"}}`, matched: true, code: ptr(-32700)},
+		{name: "neither result nor error", data: `{"jsonrpc":"2.0","id":7}`},
 		{name: "progress notification", data: `{"jsonrpc":"2.0","method":"notifications/progress","params":{}}`},
 		{name: "server request reusing the id", data: `{"jsonrpc":"2.0","id":7,"method":"sampling/createMessage"}`},
 		{name: "not json", data: `ping`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			reply, ok := ReadReply([]byte(tt.data), id)
+			reply, ok := ReadReply([]byte(tt.data))
 			if ok != tt.matched {
 				t.Fatalf("matched = %v, want %v", ok, tt.matched)
 			}

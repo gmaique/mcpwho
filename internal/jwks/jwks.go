@@ -50,9 +50,11 @@ type Set struct {
 // ErrKeyNotFound is returned when no key matches the requested key id.
 var ErrKeyNotFound = errors.New("jwks: key not found")
 
-// Parse decodes a JWKS document. Keys of unsupported types, and keys marked
-// for encryption, are skipped rather than rejected: identity providers
-// routinely publish keys a given consumer cannot use.
+// Parse decodes a JWKS document. Keys of unsupported types, keys marked for
+// encryption and keys that are malformed or too weak are skipped rather than
+// failing the document: identity providers routinely publish keys a given
+// consumer cannot use, and one bad entry must not lock out every token signed
+// with the good ones.
 func Parse(data []byte) ([]Key, error) {
 	var set Set
 	if err := json.Unmarshal(data, &set); err != nil {
@@ -64,10 +66,7 @@ func Parse(data []byte) ([]Key, error) {
 			continue
 		}
 		key, ok, err := jwk.toKey()
-		if err != nil {
-			return nil, fmt.Errorf("jwks: key %q: %w", jwk.Kid, err)
-		}
-		if ok {
+		if err == nil && ok {
 			keys = append(keys, key)
 		}
 	}
@@ -172,9 +171,11 @@ func KeyID(pub crypto.PublicKey) (string, error) {
 
 // Remote is a key set fetched from a URL. It is refreshed when the cache
 // expires and when a token names a key id that is not in the cache, which is
-// how signing-key rotation at the identity provider is picked up. Refreshes
-// triggered by unknown key ids are throttled so that tokens with made-up key
-// ids cannot be used to flood the identity provider.
+// how signing-key rotation at the identity provider is picked up. Fetches are
+// throttled: at most one per MinRefreshInterval, whether triggered by an
+// unknown key id (so made-up ids cannot flood the identity provider) or by an
+// expired cache (so a provider outage does not turn every request into a
+// fetch that waits for a timeout while usable keys are in memory).
 type Remote struct {
 	url         string
 	client      *http.Client
@@ -231,16 +232,20 @@ func (r *Remote) Lookup(ctx context.Context, kid string) (Key, error) {
 	defer r.mu.Unlock()
 
 	now := r.now()
-	stale := r.keys == nil || now.Sub(r.fetchedAt) >= r.ttl
-	if stale {
+	mayFetch := r.lastTry.IsZero() || now.Sub(r.lastTry) >= r.minInterval
+	if r.keys == nil || (now.Sub(r.fetchedAt) >= r.ttl && mayFetch) {
+		if !mayFetch {
+			return Key{}, fmt.Errorf("jwks: no keys loaded from %s; next attempt in %s", r.url, r.minInterval-now.Sub(r.lastTry))
+		}
 		if err := r.refreshLocked(ctx, now); err != nil && r.keys == nil {
 			return Key{}, err
 		}
+		mayFetch = false
 	}
 	if key, ok := r.findLocked(kid); ok {
 		return key, nil
 	}
-	if !stale && now.Sub(r.lastTry) >= r.minInterval {
+	if mayFetch {
 		if err := r.refreshLocked(ctx, now); err != nil {
 			return Key{}, fmt.Errorf("%w: %q (refresh failed: %v)", ErrKeyNotFound, kid, err)
 		}

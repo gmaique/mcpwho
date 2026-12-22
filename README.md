@@ -42,7 +42,9 @@ export MCPWHO_DEV_SECRET=demo-secret-demo-secret-demo-secret
 export DEMO_UPSTREAM_TOKEN=credential-only-the-proxy-holds
 
 bin/fakemcp --listen 127.0.0.1:19101 --bearer "$DEMO_UPSTREAM_TOKEN" &
+FAKE_PID=$!
 bin/mcpwho serve --config examples/mcpwho.yaml &
+PROXY_PID=$!
 sleep 1
 
 TOKEN=$(bin/mcpwho token mint --config examples/mcpwho.yaml --agent support-bot --user alice)
@@ -56,7 +58,7 @@ curl -s http://127.0.0.1:18080/mcp/demo \
   -H 'Mcp-Name: echo' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hello"}}}'
 
-kill %1 %2
+kill $PROXY_PID $FAKE_PID
 bin/mcpwho audit report demo-audit.jsonl
 ```
 
@@ -95,7 +97,7 @@ Www-Authenticate: Bearer resource_metadata="http://127.0.0.1:18080/.well-known/o
 {"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"verified: agent=support-bot user=alice issuer=https://idp.example.com","type":"text"}]}}
 
 == support-bot (for alice) calls delete_record: not on its allow list
-{"error":{"code":-32040,"data":{"reason":"tool_not_allowed","request_id":"44ccdcd5596c3936c0f2031ad1deb3a9"},"message":"tool \"delete_record\" is not permitted for this client"},"id":1,"jsonrpc":"2.0"}
+{"error":{"code":-32040,"data":{"reason":"tool_not_allowed","request_id":"b4ff16b2ba7c9f604f2469a6c523bbb3"},"message":"tool \"delete_record\" is not permitted for this client"},"id":1,"jsonrpc":"2.0"}
 
 == ide-agent (for bob, via planner) calls whoami
 {"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"verified: agent=ide-agent user=bob issuer=https://idp.example.com actors=ide-agent,planner","type":"text"}]}}
@@ -119,7 +121,7 @@ data: {"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"liftoff","type":"tex
 {"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"the tool failed on purpose","type":"text"}],"isError":true}}
 
 == ide-agent (for bob) calls delete_record: explicitly denied
-{"error":{"code":-32040,"data":{"reason":"tool_denied","request_id":"4a34d1e499209ed11bad6d92cdd84f59"},"message":"tool \"delete_record\" is not permitted for this client"},"id":1,"jsonrpc":"2.0"}
+{"error":{"code":-32040,"data":{"reason":"tool_denied","request_id":"4049792da2f4d8359c6674099f9dfebb"},"message":"tool \"delete_record\" is not permitted for this client"},"id":1,"jsonrpc":"2.0"}
 
 == header says echo, body says delete_record: rejected with -32020
 {"error":{"code":-32020,"message":"Mcp-Name header does not match the body target"},"id":1,"jsonrpc":"2.0"}
@@ -127,11 +129,11 @@ data: {"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"liftoff","type":"tex
 == support-bot calls echo three more times: the per-agent-and-tool bucket holds 3
 {"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"call 2","type":"text"}]}}
 {"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"call 3","type":"text"}]}}
-{"error":{"code":-32041,"data":{"reason":"rate_limit_agent_tool","request_id":"50ff5cdcc56637b89c11e6632f480585","retry_after_seconds":59},"message":"rate limit exceeded"},"id":1,"jsonrpc":"2.0"}
+{"error":{"code":-32041,"data":{"reason":"rate_limit_agent_tool","request_id":"d05bdf4aa849f1e3979dbb0d3f926932","retry_after_seconds":59},"message":"rate limit exceeded"},"id":1,"jsonrpc":"2.0"}
 
 == old revision (2025-06-18): ide-agent opens a session, support-bot tries to reuse it
 ide-agent:   {"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"5","type":"text"}]}} (HTTP 200)
-support-bot: {"error":{"code":-32042,"data":{"reason":"session_identity_mismatch","request_id":"3f4567eca32206b6ff8d8610cd259ad4"},"message":"session not found; initialize again"},"id":1,"jsonrpc":"2.0"} (HTTP 404)
+support-bot: {"error":{"code":-32042,"data":{"reason":"session_identity_mismatch","request_id":"e6a0588eb24977f40e16463182d5f987"},"message":"session not found; initialize again"},"id":1,"jsonrpc":"2.0"} (HTTP 404)
 
 == metrics (the user is never a label)
 mcpwho_auth_failures_total{reason="missing_token"} 1
@@ -154,27 +156,27 @@ mcpwho_denials_total{reason="tool_denied",upstream="demo"} 1
 mcpwho_denials_total{reason="tool_not_allowed",upstream="demo"} 1
 
 == one audit record
-{"seq":4,"time":"2026-12-22T12:59:31.948937Z","request_id":"44ccdcd5596c3936c0f2031ad1deb3a9","upstream":"demo","protocol_version":"2026-07-28","kind":"request","method":"tools/call","name":"delete_record","rpc_id":"1","agent":"support-bot","user":"alice","issuer":"https://idp.example.com","token_id":"4f63d64b208cd1ebfd7f9d28","arg_keys":["id"],"args_sha256":"8aa5b6751d68bd72901cea96bbbddca8624efa387d5442a63197d5fedb2b693d","decision":"deny","deny_reason":"tool_not_allowed","outcome":"denied","http_status":200,"rpc_error_code":-32040,"response_bytes":201,"duration_ms":0.167,"ttfb_ms":0.166,"prev_hash":"59f387502adf0c153bf07e3a3d5ae0048e2c9d9b1d28693b895e5a0b7244ca28","hash":"f9218a493d9d2f4d987b88a31f1b47d979839828ac44b5d3f9fe256bc15c8d11"}
+{"seq":4,"time":"2026-12-22T13:15:30.649571Z","request_id":"b4ff16b2ba7c9f604f2469a6c523bbb3","upstream":"demo","protocol_version":"2026-07-28","kind":"request","method":"tools/call","name":"delete_record","rpc_id":"1","agent":"support-bot","user":"alice","issuer":"https://idp.example.com","token_id":"9411b6dbb2ad6fdeb1bf9582","arg_keys":["id"],"args_sha256":"8aa5b6751d68bd72901cea96bbbddca8624efa387d5442a63197d5fedb2b693d","decision":"deny","deny_reason":"tool_not_allowed","outcome":"denied","http_status":200,"rpc_error_code":-32040,"response_bytes":201,"duration_ms":0.13,"ttfb_ms":0.13,"prev_hash":"c68c2698224b2b7f8574ad7865e41f15316870f658d9c8df027f793cff24fa6f","hash":"8b2750e8c1aa280c6898ebf15737b33d61a112d7b030462c1b63d4e2af14182c"}
 
 == mcpwho audit verify
-OK  records=15  head=d4441ee656d0344eb7b21f2b68a8ca009fb4dd4757c18a94f1b625edf5b853bd
+OK  records=15  head=f627ecb8f32314bbee2b75f1f486cba27559783450535e68b1115452b26ff65e
 
 == mcpwho audit report
-chain: ok (15 records, head d4441ee656d0344eb7b21f2b68a8ca009fb4dd4757c18a94f1b625edf5b853bd)
-records: 15   from 2026-12-22T12:59:31.816621Z to 2026-12-22T12:59:33.230463Z
+chain: ok (15 records, head f627ecb8f32314bbee2b75f1f486cba27559783450535e68b1115452b26ff65e)
+records: 15   from 2026-12-22T13:15:30.513537Z to 2026-12-22T13:15:31.696402Z
 
 AGENT        USER   UPSTREAM  METHOD      NAME           CALLS  ERRORS  DENIED  ERR%   P50_MS  P95_MS
-ide-agent    bob    demo      initialize  -              1      0       0       0.0    1.0     1.0
-ide-agent    bob    demo      tools/call  add            1      0       0       0.0    0.7     0.7
-ide-agent    bob    demo      tools/call  countdown      1      0       0       0.0    605.8   605.8
-ide-agent    bob    demo      tools/call  delete_record  2      1       1       100.0  0.3     0.3
-ide-agent    bob    demo      tools/call  fail           1      1       0       100.0  1.3     1.3
-ide-agent    bob    demo      tools/call  whoami         1      0       0       0.0    0.8     0.8
+ide-agent    bob    demo      initialize  -              1      0       0       0.0    0.5     0.5
+ide-agent    bob    demo      tools/call  add            1      0       0       0.0    0.4     0.4
+ide-agent    bob    demo      tools/call  countdown      1      0       0       0.0    606.9   606.9
+ide-agent    bob    demo      tools/call  delete_record  2      1       1       100.0  0.2     0.2
+ide-agent    bob    demo      tools/call  fail           1      1       0       100.0  0.7     0.7
+ide-agent    bob    demo      tools/call  whoami         1      0       0       0.0    1.0     1.0
 support-bot  alice  demo      tools/call  add            1      0       1       -      -       -
 support-bot  alice  demo      tools/call  delete_record  1      0       1       -      -       -
-support-bot  alice  demo      tools/call  echo           4      0       1       0.0    0.7     1.0
-support-bot  alice  demo      tools/call  whoami         1      0       0       0.0    2.6     2.6
-support-bot  alice  demo      tools/list  -              1      0       0       0.0    2.5     2.5
+support-bot  alice  demo      tools/call  echo           4      0       1       0.0    0.5     0.7
+support-bot  alice  demo      tools/call  whoami         1      0       0       0.0    2.7     2.7
+support-bot  alice  demo      tools/list  -              1      0       0       0.0    2.9     2.9
 
 denials
 AGENT        USER   REASON                     COUNT
@@ -184,8 +186,8 @@ support-bot  alice  session_identity_mismatch  1
 support-bot  alice  tool_not_allowed           1
 
 == mcpwho audit report --agent support-bot --tool 'delete_*'
-chain: ok (15 records, head d4441ee656d0344eb7b21f2b68a8ca009fb4dd4757c18a94f1b625edf5b853bd)
-records: 1   from 2026-12-22T12:59:31.948937Z to 2026-12-22T12:59:31.948937Z
+chain: ok (15 records, head f627ecb8f32314bbee2b75f1f486cba27559783450535e68b1115452b26ff65e)
+records: 1   from 2026-12-22T13:15:30.649571Z to 2026-12-22T13:15:30.649571Z
 
 AGENT        USER   UPSTREAM  METHOD      NAME           CALLS  ERRORS  DENIED  ERR%  P50_MS  P95_MS
 support-bot  alice  demo      tools/call  delete_record  1      0       1       -     -       -
@@ -272,7 +274,7 @@ The upstream gets the credential configured for it (`bearer_token` or `headers`)
 | Upstream unreachable, or it rejected the proxy's credential | 502 | `-32043` |
 | Audit log cannot be written | 503 | `-32043` |
 
-A policy denial is HTTP 200 with a JSON-RPC error on purpose: a 403 would look like an OAuth scope problem and send clients into re-authorization. Codes `-32040` to `-32043` are mcpwho's own, from the range JSON-RPC reserves for implementation-defined errors. Every response carries `X-Mcpwho-Request-Id`, which is the `request_id` of the audit record.
+A policy denial is HTTP 200 with a JSON-RPC error on purpose: a 403 would look like an OAuth scope problem and send clients into re-authorization. Codes `-32040` to `-32043` are mcpwho's own, from the range JSON-RPC reserves for implementation-defined errors. They were chosen without checking every code the MCP specification assigns in that range, other than `-32020`; treat them as provisional. Every response carries `X-Mcpwho-Request-Id`, which is the `request_id` of the audit record.
 
 Duplicate object keys, and member names that differ from the expected ones only by letter case, are rejected. The proxy decides policy on its reading of the body and the upstream parses the same bytes with a different parser; a body like `{"name":"read","name":"delete"}` must not be read one way here and another way there.
 
@@ -348,7 +350,7 @@ A rule applies to a call when the agent matches one of `agents` and, if the rule
 
 Policy governs `tools/call` and filters `tools/list`. Other methods (`resources/read`, `prompts/get`, and the rest) are forwarded and audited but not subject to rules; rate limits `per_agent` and `per_user` apply to everything.
 
-When any rule exists or the default is `deny`, `tools/list` responses are rewritten to drop tools the caller could not call, in JSON responses and in SSE responses alike. If such a response cannot be read (too large, compressed, not JSON), it is not shown: the client gets a 502. A filtered response is re-serialized, so member order may differ from what the upstream sent; an unfiltered one is forwarded untouched.
+When any rule exists or the default is `deny`, `tools/list` responses are rewritten to drop tools the caller could not call, in JSON responses and in SSE responses alike. If such a response cannot be read (too large, compressed, not JSON), it is not shown: for a JSON response the client gets a 502; for an SSE response, whose status line has already been sent, the stream is closed without the list. A filtered response is re-serialized, so member order may differ from what the upstream sent; an unfiltered one is forwarded untouched.
 
 Rate limits are token buckets: `{rate: 60, per: 1m, burst: 10}` refills one token per second and holds at most ten.
 
@@ -438,7 +440,7 @@ What the specification leaves undefined, and mcpwho fills in its own way:
 - No semantics for `sub`, `client_id` or `act` in access tokens: mcpwho's mapping is a convention (RFC 9068 for `client_id`/`sub`, RFC 8693 for `act`), not something the spec mandates.
 - No way to tell an upstream who a proxied call is for: `X-Mcpwho-Identity` is a mcpwho invention.
 - No audit log format, no tamper evidence: the record schema above is mcpwho's.
-- No rate limiting, no per-tool authorization model, no error codes for either: the policy language and codes `-32040` to `-32043` are mcpwho's.
+- No rate limiting and no per-tool authorization model: the policy language and codes `-32040` to `-32043` are mcpwho's.
 - `clientInfo` is not authenticated by anything in the protocol; mcpwho does not pretend otherwise.
 
 These are local choices and may not interoperate with other gateways.
@@ -492,9 +494,9 @@ What it does not do, and what to know before relying on it:
 
 ## Related projects
 
-General-purpose MCP gateways already exist: IBM's ContextForge, agentgateway, and the MCP gateways from Docker and Microsoft, among others. They cover much more ground than this project does, including server registries and discovery, protocol translation, federation, tool aggregation, and management interfaces. If you need a gateway, look at those first.
+General-purpose MCP gateways already exist: IBM's ContextForge, agentgateway, and the MCP gateways from Docker and Microsoft, among others. They are broader projects than this one. If you need a gateway, look at those first.
 
-mcpwho is narrower. It does one thing: establish, from validated tokens, which agent called which tool for which user, and keep a record of it that can be checked. It does not aggregate or federate servers, translate protocols, or manage anything. It can sit behind or in front of a gateway. No comparison of features or performance with those projects has been made here, and none is claimed.
+mcpwho is narrower. It does one thing: establish, from validated tokens, which agent called which tool for which user, and keep a record of it that can be checked. It does not aggregate servers, translate protocols, or manage anything. This README makes no statement about what those projects do or do not offer for attribution; their features were not surveyed for it, and no comparison of features or performance is claimed.
 
 ## Development
 
@@ -505,7 +507,7 @@ make build   # bin/mcpwho
 make demo
 ```
 
-The tests use `httptest` servers only; they need no network access and no credentials. Design decisions and their trade-offs are in [`docs/design.md`](docs/design.md).
+The tests talk to `httptest` fakes on loopback only; they need no outside network access and no credentials. One test (`internal/app`) starts the real server on loopback ports it picks itself. Design decisions and their trade-offs are in [`docs/design.md`](docs/design.md).
 
 Layout:
 

@@ -27,8 +27,7 @@ const (
 	HeaderName            = "Mcp-Name"
 	HeaderSessionID       = "Mcp-Session-Id"
 
-	MetaClientInfo      = "io.modelcontextprotocol/clientInfo"
-	MetaProtocolVersion = "io.modelcontextprotocol/protocolVersion"
+	MetaClientInfo = "io.modelcontextprotocol/clientInfo"
 
 	MethodInitialize = "initialize"
 	MethodToolsCall  = "tools/call"
@@ -81,10 +80,8 @@ type Message struct {
 	Args json.RawMessage
 	// Client is the self-declared client info: params.clientInfo on
 	// initialize, or the _meta entry in stateless revisions.
-	Client *ClientInfo
-	// MetaProtocolVersion is the protocol version declared in _meta.
-	MetaProtocolVersion string
-	TraceParent         string
+	Client      *ClientInfo
+	TraceParent string
 }
 
 // Error is a protocol-level rejection carrying the JSON-RPC code to answer
@@ -237,7 +234,6 @@ func (m *Message) readMeta(params map[string]json.RawMessage) {
 	if ci := clientInfo(meta[MetaClientInfo]); ci != nil {
 		m.Client = ci
 	}
-	_ = json.Unmarshal(meta[MetaProtocolVersion], &m.MetaProtocolVersion)
 	_ = json.Unmarshal(meta["traceparent"], &m.TraceParent)
 }
 

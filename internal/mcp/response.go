@@ -1,7 +1,6 @@
 package mcp
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,19 +14,21 @@ type Reply struct {
 	ToolError bool
 }
 
-// ReadReply interprets data as the JSON-RPC response to the request with the
-// given id. It returns false when data is something else, such as a
-// notification or a server-to-client request sharing the stream.
-func ReadReply(data []byte, id json.RawMessage) (Reply, bool) {
+// ReadReply interprets data as a JSON-RPC response. It returns false when
+// data is something else, such as a notification or a server-to-client
+// request sharing the stream.
+//
+// The response id is deliberately not compared with the request id. One POST
+// carries one request, so the response on its stream is the response to it;
+// and a server that re-encodes the id (1.0 as 1, an escaped string as a plain
+// one) must not thereby get its tool list past the filter or its error past
+// the audit record.
+func ReadReply(data []byte) (Reply, bool) {
 	top, err := object(data)
 	if err != nil {
 		return Reply{}, false
 	}
 	if _, isRequest := top["method"]; isRequest {
-		return Reply{}, false
-	}
-	rawID, ok := top["id"]
-	if !ok || !bytes.Equal(compact(rawID), id) {
 		return Reply{}, false
 	}
 	if rawErr, ok := top["error"]; ok && !isNull(rawErr) {

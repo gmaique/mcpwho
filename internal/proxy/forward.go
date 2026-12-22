@@ -214,7 +214,7 @@ func (p *Proxy) relayJSON(ctx context.Context, c *call, resp *http.Response) {
 		c.rec.Detail = "response larger than the inspection limit; outcome not read"
 		return
 	}
-	if reply, ok := mcp.ReadReply(body, c.msg.ID); ok {
+	if reply, ok := mcp.ReadReply(body); ok {
 		p.recordReply(c, reply)
 		return
 	}
@@ -289,7 +289,7 @@ func (p *Proxy) relaySSE(ctx context.Context, c *call, resp *http.Response) {
 				if ev.Oversized || reply != nil {
 					continue
 				}
-				if r, ok := mcp.ReadReply(ev.Data, c.msg.ID); ok {
+				if r, ok := mcp.ReadReply(ev.Data); ok {
 					reply = &r
 					p.recordReply(c, r)
 				}
@@ -322,7 +322,7 @@ func (p *Proxy) filterEvent(c *call, ev mcp.SSEEvent) ([]byte, bool) {
 	if ev.Oversized {
 		return nil, false
 	}
-	if _, isReply := mcp.ReadReply(ev.Data, c.msg.ID); !isReply {
+	if _, isReply := mcp.ReadReply(ev.Data); !isReply {
 		return ev.Raw, true
 	}
 	filtered, hidden, err := mcp.FilterTools(ev.Data, p.keepTool(c))
