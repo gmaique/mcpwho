@@ -21,8 +21,9 @@ func MirrorsHeaders(revision string) bool {
 }
 
 // HasSessions reports whether a revision uses initialize and Mcp-Session-Id.
-// A request without a version header is treated as an old revision, as the
-// older specifications instruct.
+// A request without a version header is treated as an old revision: that is
+// the reading under which nothing is skipped, since policy works from the
+// body either way and session binding stays on.
 func HasSessions(revision string) bool { return !MirrorsHeaders(revision) }
 
 // CheckHeaders verifies that the mirrored headers agree with the body. The

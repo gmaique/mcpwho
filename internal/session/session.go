@@ -33,8 +33,7 @@ type entry struct {
 
 // Store is a bounded, expiring map from session to Binding. When full, the
 // least recently used session is forgotten; its client then gets "session
-// not found" and initializes again, which those revisions define as the
-// recovery path.
+// not found" and has to initialize again.
 type Store struct {
 	ttl time.Duration
 	max int

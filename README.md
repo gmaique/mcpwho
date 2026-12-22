@@ -1,0 +1,532 @@
+# mcpwho
+
+An identity-attributing reverse proxy for [Model Context Protocol](https://modelcontextprotocol.io) servers over Streamable HTTP.
+
+When an agent calls a tool on an MCP server, the server's logs usually say that *a request arrived*. They rarely say which agent sent it, which person that agent was acting for, or whether that pairing was allowed to call that tool. The MCP specification requires OAuth for HTTP transports, but it defines no audit trail, no per-call agent or user identity, and no rate limiting; each server is left to work that out. mcpwho sits in front of one or more MCP servers, authenticates every call, and writes down an answer to "who called what" that can be checked afterwards.
+
+For each call it records the authenticated agent (the OAuth client), the end user (the token subject), the delegation chain if there is one, the method and tool, the argument keys and a hash of the arguments, the policy decision, and the outcome. Records go to an append-only JSONL file in which each line commits to the previous one.
+
+Status: a first version. It is tested against a fake MCP server that lives in this repository, not yet against the official SDKs or third-party servers. See [Limitations](#threat-model-and-limitations) before relying on it.
+
+## What it does
+
+- Validates JWT bearer tokens as an OAuth 2.1 resource server: signature (RS256/ES256 from a JWKS URL, with refresh when a new key id appears), issuer, audience, expiry. Serves RFC 9728 protected resource metadata and answers 401/403 with the `WWW-Authenticate` header MCP clients use for discovery.
+- Derives **agent** from `client_id` (or `azp`), **user** from `sub`, and the **delegation chain** from the RFC 8693 `act` claim. The claim names are configurable.
+- Never forwards the client's token. The upstream receives the proxy's own credential, plus a short-lived ES256-signed JWT (`X-Mcpwho-Identity`) stating who the call is for, which the upstream can verify against the proxy's JWKS.
+- Parses each JSON-RPC message and, for revision 2026-07-28, enforces that the `Mcp-Method` and `Mcp-Name` headers match the body (HTTP 400, JSON-RPC error `-32020` otherwise).
+- Applies per-agent tool allow/deny rules and token-bucket rate limits keyed by agent, by user, and by agent and tool. Hides tools an agent may not call from `tools/list` responses.
+- Relays JSON and SSE responses. SSE is forwarded chunk by chunk with a flush after each. Nothing is held back, with one exception: a `tools/list` stream that policy has to filter is forwarded event by event.
+- Writes one hash-chained audit record per call. `mcpwho audit verify` checks the chain, `mcpwho audit report` aggregates it.
+- Exposes Prometheus metrics. The user is never a metric label.
+- For clients on older revisions (2025-06-18, 2025-11-25), binds each `Mcp-Session-Id` to the identity that created it, so a session id cannot be used by anyone else.
+
+## Quick start
+
+Requires Go 1.25 or newer and `curl`.
+
+```sh
+git clone https://github.com/gmaique/mcpwho
+cd mcpwho
+make demo
+```
+
+`make demo` builds the proxy and a fake MCP server, starts both on localhost, makes calls as two agents, and prints the audit report. Its output is [below](#demo-output).
+
+The same thing by hand:
+
+```sh
+go build -o bin/mcpwho ./cmd/mcpwho
+go build -o bin/fakemcp ./examples/fakemcp
+
+export MCPWHO_DEV_SECRET=demo-secret-demo-secret-demo-secret
+export DEMO_UPSTREAM_TOKEN=credential-only-the-proxy-holds
+
+bin/fakemcp --listen 127.0.0.1:19101 --bearer "$DEMO_UPSTREAM_TOKEN" &
+bin/mcpwho serve --config examples/mcpwho.yaml &
+sleep 1
+
+TOKEN=$(bin/mcpwho token mint --config examples/mcpwho.yaml --agent support-bot --user alice)
+
+curl -s http://127.0.0.1:18080/mcp/demo \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/call' \
+  -H 'Mcp-Name: echo' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hello"}}}'
+
+kill %1 %2
+bin/mcpwho audit report demo-audit.jsonl
+```
+
+`token mint` signs with the HS256 secret in the example configuration. It exists so the proxy can be tried without an identity provider. With a real one, set `auth.jwks_url` and drop `static_keys`; `token mint` then refuses to run.
+
+To put it in front of a real server, copy [`mcpwho.example.yaml`](mcpwho.example.yaml), which documents every key, and run `mcpwho serve --config mcpwho.yaml`. A `Dockerfile` is included:
+
+```sh
+docker build -t mcpwho .
+docker run --rm -p 8080:8080 -v "$PWD/mcpwho.yaml:/etc/mcpwho/mcpwho.yaml:ro" mcpwho
+```
+
+The container runs as a non-root user, so `audit.path` must point at a volume that user can write.
+
+## Demo output
+
+This is the unedited output of `make demo` (`examples/demo.sh`). Request ids, hashes and timings change on every run.
+
+The policy in [`examples/mcpwho.yaml`](examples/mcpwho.yaml) denies by default, lets `support-bot` call `echo`, `add`, `whoami` and `fail`, lets `ide-agent` call anything except `delete_*` when acting for `bob`, and allows three calls per minute per agent and tool.
+
+```text
+== no token: 401 with a pointer to the resource metadata
+HTTP/1.1 401 Unauthorized
+Www-Authenticate: Bearer resource_metadata="http://127.0.0.1:18080/.well-known/oauth-protected-resource/mcp/demo"
+
+== the metadata that pointer leads to (RFC 9728)
+{"resource":"http://127.0.0.1:18080/mcp/demo","authorization_servers":["https://idp.example.com"],"bearer_methods_supported":["header"],"resource_name":"demo"}
+
+== support-bot (for alice) lists tools: policy hides what it may not call
+{"id":1,"jsonrpc":"2.0","result":{"tools":[{"description":"Returns the text it is given.","inputSchema":{"type":"object"},"name":"echo"},{"description":"Adds two numbers.","inputSchema":{"type":"object"},"name":"add"},{"description":"Always reports a tool error.","inputSchema":{"type":"object"},"name":"fail"},{"description":"Reports the caller identity asserted by the proxy.","inputSchema":{"type":"object"},"name":"whoami"}]}}
+
+== support-bot (for alice) calls echo
+{"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"hello","type":"text"}]}}
+
+== support-bot (for alice) calls whoami: the upstream verifies the proxy's signed identity header
+{"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"verified: agent=support-bot user=alice issuer=https://idp.example.com","type":"text"}]}}
+
+== support-bot (for alice) calls delete_record: not on its allow list
+{"error":{"code":-32040,"data":{"reason":"tool_not_allowed","request_id":"44ccdcd5596c3936c0f2031ad1deb3a9"},"message":"tool \"delete_record\" is not permitted for this client"},"id":1,"jsonrpc":"2.0"}
+
+== ide-agent (for bob, via planner) calls whoami
+{"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"verified: agent=ide-agent user=bob issuer=https://idp.example.com actors=ide-agent,planner","type":"text"}]}}
+
+== ide-agent (for bob) calls countdown: an SSE response, relayed as it is produced
+event: message
+data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"message":"3","progress":1,"total":3}}
+
+event: message
+data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"message":"2","progress":2,"total":3}}
+
+event: message
+data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"message":"1","progress":3,"total":3}}
+
+event: message
+data: {"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"liftoff","type":"text"}]}}
+
+
+
+== ide-agent (for bob) calls fail: the tool reports an error
+{"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"the tool failed on purpose","type":"text"}],"isError":true}}
+
+== ide-agent (for bob) calls delete_record: explicitly denied
+{"error":{"code":-32040,"data":{"reason":"tool_denied","request_id":"4a34d1e499209ed11bad6d92cdd84f59"},"message":"tool \"delete_record\" is not permitted for this client"},"id":1,"jsonrpc":"2.0"}
+
+== header says echo, body says delete_record: rejected with -32020
+{"error":{"code":-32020,"message":"Mcp-Name header does not match the body target"},"id":1,"jsonrpc":"2.0"}
+
+== support-bot calls echo three more times: the per-agent-and-tool bucket holds 3
+{"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"call 2","type":"text"}]}}
+{"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"call 3","type":"text"}]}}
+{"error":{"code":-32041,"data":{"reason":"rate_limit_agent_tool","request_id":"50ff5cdcc56637b89c11e6632f480585","retry_after_seconds":59},"message":"rate limit exceeded"},"id":1,"jsonrpc":"2.0"}
+
+== old revision (2025-06-18): ide-agent opens a session, support-bot tries to reuse it
+ide-agent:   {"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"5","type":"text"}]}} (HTTP 200)
+support-bot: {"error":{"code":-32042,"data":{"reason":"session_identity_mismatch","request_id":"3f4567eca32206b6ff8d8610cd259ad4"},"message":"session not found; initialize again"},"id":1,"jsonrpc":"2.0"} (HTTP 404)
+
+== metrics (the user is never a label)
+mcpwho_auth_failures_total{reason="missing_token"} 1
+mcpwho_calls_total{agent="ide-agent",method="initialize",outcome="ok",tool="",upstream="demo"} 1
+mcpwho_calls_total{agent="ide-agent",method="tools/call",outcome="denied",tool="delete_record",upstream="demo"} 1
+mcpwho_calls_total{agent="ide-agent",method="tools/call",outcome="invalid",tool="delete_record",upstream="demo"} 1
+mcpwho_calls_total{agent="ide-agent",method="tools/call",outcome="ok",tool="add",upstream="demo"} 1
+mcpwho_calls_total{agent="ide-agent",method="tools/call",outcome="ok",tool="countdown",upstream="demo"} 1
+mcpwho_calls_total{agent="ide-agent",method="tools/call",outcome="ok",tool="whoami",upstream="demo"} 1
+mcpwho_calls_total{agent="ide-agent",method="tools/call",outcome="tool_error",tool="fail",upstream="demo"} 1
+mcpwho_calls_total{agent="support-bot",method="tools/call",outcome="denied",tool="add",upstream="demo"} 1
+mcpwho_calls_total{agent="support-bot",method="tools/call",outcome="denied",tool="delete_record",upstream="demo"} 1
+mcpwho_calls_total{agent="support-bot",method="tools/call",outcome="ok",tool="echo",upstream="demo"} 3
+mcpwho_calls_total{agent="support-bot",method="tools/call",outcome="ok",tool="whoami",upstream="demo"} 1
+mcpwho_calls_total{agent="support-bot",method="tools/call",outcome="rate_limited",tool="echo",upstream="demo"} 1
+mcpwho_calls_total{agent="support-bot",method="tools/list",outcome="ok",tool="",upstream="demo"} 1
+mcpwho_denials_total{reason="rate_limit_agent_tool",upstream="demo"} 1
+mcpwho_denials_total{reason="session_identity_mismatch",upstream="demo"} 1
+mcpwho_denials_total{reason="tool_denied",upstream="demo"} 1
+mcpwho_denials_total{reason="tool_not_allowed",upstream="demo"} 1
+
+== one audit record
+{"seq":4,"time":"2026-12-22T12:59:31.948937Z","request_id":"44ccdcd5596c3936c0f2031ad1deb3a9","upstream":"demo","protocol_version":"2026-07-28","kind":"request","method":"tools/call","name":"delete_record","rpc_id":"1","agent":"support-bot","user":"alice","issuer":"https://idp.example.com","token_id":"4f63d64b208cd1ebfd7f9d28","arg_keys":["id"],"args_sha256":"8aa5b6751d68bd72901cea96bbbddca8624efa387d5442a63197d5fedb2b693d","decision":"deny","deny_reason":"tool_not_allowed","outcome":"denied","http_status":200,"rpc_error_code":-32040,"response_bytes":201,"duration_ms":0.167,"ttfb_ms":0.166,"prev_hash":"59f387502adf0c153bf07e3a3d5ae0048e2c9d9b1d28693b895e5a0b7244ca28","hash":"f9218a493d9d2f4d987b88a31f1b47d979839828ac44b5d3f9fe256bc15c8d11"}
+
+== mcpwho audit verify
+OK  records=15  head=d4441ee656d0344eb7b21f2b68a8ca009fb4dd4757c18a94f1b625edf5b853bd
+
+== mcpwho audit report
+chain: ok (15 records, head d4441ee656d0344eb7b21f2b68a8ca009fb4dd4757c18a94f1b625edf5b853bd)
+records: 15   from 2026-12-22T12:59:31.816621Z to 2026-12-22T12:59:33.230463Z
+
+AGENT        USER   UPSTREAM  METHOD      NAME           CALLS  ERRORS  DENIED  ERR%   P50_MS  P95_MS
+ide-agent    bob    demo      initialize  -              1      0       0       0.0    1.0     1.0
+ide-agent    bob    demo      tools/call  add            1      0       0       0.0    0.7     0.7
+ide-agent    bob    demo      tools/call  countdown      1      0       0       0.0    605.8   605.8
+ide-agent    bob    demo      tools/call  delete_record  2      1       1       100.0  0.3     0.3
+ide-agent    bob    demo      tools/call  fail           1      1       0       100.0  1.3     1.3
+ide-agent    bob    demo      tools/call  whoami         1      0       0       0.0    0.8     0.8
+support-bot  alice  demo      tools/call  add            1      0       1       -      -       -
+support-bot  alice  demo      tools/call  delete_record  1      0       1       -      -       -
+support-bot  alice  demo      tools/call  echo           4      0       1       0.0    0.7     1.0
+support-bot  alice  demo      tools/call  whoami         1      0       0       0.0    2.6     2.6
+support-bot  alice  demo      tools/list  -              1      0       0       0.0    2.5     2.5
+
+denials
+AGENT        USER   REASON                     COUNT
+ide-agent    bob    tool_denied                1
+support-bot  alice  rate_limit_agent_tool      1
+support-bot  alice  session_identity_mismatch  1
+support-bot  alice  tool_not_allowed           1
+
+== mcpwho audit report --agent support-bot --tool 'delete_*'
+chain: ok (15 records, head d4441ee656d0344eb7b21f2b68a8ca009fb4dd4757c18a94f1b625edf5b853bd)
+records: 1   from 2026-12-22T12:59:31.948937Z to 2026-12-22T12:59:31.948937Z
+
+AGENT        USER   UPSTREAM  METHOD      NAME           CALLS  ERRORS  DENIED  ERR%  P50_MS  P95_MS
+support-bot  alice  demo      tools/call  delete_record  1      0       1       -     -       -
+
+denials
+AGENT        USER   REASON            COUNT
+support-bot  alice  tool_not_allowed  1
+
+== edit one record (alice -> mallory) in a copy, then verify the copy
+FAILED after 3 valid records
+mcpwho: audit: chain broken at line 4: content does not match its hash (record was modified)
+
+== drop one record from a copy, then verify the copy
+FAILED after 5 valid records
+mcpwho: audit: chain broken at line 6: prev_hash does not match the preceding record (records were removed, inserted or reordered)
+```
+
+## How identity is derived, and what is trusted
+
+| Field in the record | Source | Trust |
+|---|---|---|
+| `agent` | `client_id` claim, else `azp` (configurable, dotted paths such as `act.sub` allowed) | Authenticated: vouched for by the token issuer. |
+| `user` | `sub` claim | Authenticated. |
+| `issuer` | `iss` claim | Authenticated; must equal `auth.issuer`. |
+| `actors` | nested RFC 8693 `act` claim, current actor first | Authenticated, as far as the issuer populates it. Recorded, not used by policy. |
+| `token_id` | `jti` claim | Authenticated. Lets a record be tied to an issued token. |
+| `client_declared` | `params.clientInfo` on `initialize`, or `params._meta["io.modelcontextprotocol/clientInfo"]` | **Not authenticated.** Any client can claim any name. Always written with `"verified": false`. |
+| `trace_id` | `traceparent` in `_meta` or in the HTTP header | Not authenticated. For correlation only. |
+
+A token is accepted only if all of these hold:
+
+- its signature verifies with a key from the configured JWKS or static keys, using the algorithm that key is for (a JWKS deployment never accepts HS256, and `none` is never accepted);
+- `iss` equals `auth.issuer`;
+- `aud` contains the route's resource URL (`public_url` + `prefix`), or one of `auth.extra_audiences`;
+- `exp` is present and in the future, and `nbf`, if present, is in the past (within `auth.leeway`);
+- an agent claim and a user claim are present;
+- it carries every scope in `auth.required_scopes`.
+
+Because the audience is per route, a token issued for `/mcp/github` is rejected at `/mcp/tickets`.
+
+"Agent" here means the OAuth client the token was issued to. If ten agent processes share one client id, mcpwho sees one agent. Distinguishing them is the identity provider's job: issue a client per agent, or put the distinction in `act`.
+
+### What the upstream receives
+
+The client's `Authorization` header stops at the proxy, along with cookies and every header not on a short allowlist (`Accept`, `Content-Type`, the `MCP-*`/`Mcp-*` protocol headers, `Last-Event-ID`, W3C trace headers, `User-Agent`). The request body is forwarded byte for byte. The query string is not forwarded.
+
+The upstream gets the credential configured for it (`bearer_token` or `headers`), and `X-Mcpwho-Identity`, a JWT signed by the proxy:
+
+```json
+{
+  "iss": "https://mcp.example.com",
+  "aud": "github",
+  "sub": "alice",
+  "agent": "support-bot",
+  "client_iss": "https://idp.example.com",
+  "act_chain": ["support-bot", "planner"],
+  "mcp_method": "tools/call",
+  "mcp_name": "search",
+  "mcp_args_sha256": "8aa5…",
+  "jti": "<request id>",
+  "iat": 1798000000,
+  "exp": 1798000060
+}
+```
+
+`aud` is the upstream's `name`. The method, name and argument hash bind the assertion to one call, and it expires after `identity_header.ttl` (one minute by default). The verification key is published at `/.well-known/mcpwho/jwks.json`. A header of the same name sent by a client is discarded. An upstream that does not verify this header gains nothing from it; an upstream reachable without going through the proxy is not protected by any of this.
+
+## What clients see
+
+| Situation | HTTP | Body |
+|---|---|---|
+| No token | 401, `WWW-Authenticate: Bearer resource_metadata="…"` | JSON-RPC error |
+| Invalid, expired or wrong-audience token | 401, `error="invalid_token"` | JSON-RPC error |
+| Token lacks a required scope | 403, `error="insufficient_scope"` | JSON-RPC error |
+| Token in the query string | 400, `error="invalid_request"` | JSON-RPC error |
+| Signing keys cannot be fetched | 503 | JSON-RPC error |
+| Not POST | 405, `Allow: POST` | JSON-RPC error |
+| Malformed JSON-RPC, batch, duplicate keys | 400 | `-32700` or `-32600` |
+| Request body over `limits.max_request_bytes` | 413 | `-32600` |
+| Header/body mismatch (2026-07-28) | 400 | `-32020` |
+| Tool not permitted | 200 | `-32040`, `data.reason` = `tool_denied` or `tool_not_allowed` |
+| Rate limited | 429, `Retry-After` | `-32041`, `data.reason` names the bucket |
+| Unknown or foreign session (old revisions) | 404 | `-32042` |
+| Upstream unreachable, or it rejected the proxy's credential | 502 | `-32043` |
+| Audit log cannot be written | 503 | `-32043` |
+
+A policy denial is HTTP 200 with a JSON-RPC error on purpose: a 403 would look like an OAuth scope problem and send clients into re-authorization. Codes `-32040` to `-32043` are mcpwho's own, from the range JSON-RPC reserves for implementation-defined errors. Every response carries `X-Mcpwho-Request-Id`, which is the `request_id` of the audit record.
+
+Duplicate object keys, and member names that differ from the expected ones only by letter case, are rejected. The proxy decides policy on its reading of the body and the upstream parses the same bytes with a different parser; a body like `{"name":"read","name":"delete"}` must not be read one way here and another way there.
+
+## Configuration
+
+[`mcpwho.example.yaml`](mcpwho.example.yaml) is the full reference with comments. Unknown keys are rejected at startup. `${NAME}` is replaced from the environment in `secret`, `bearer_token` and `headers` values, and nowhere else.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `listen` | `:8080` | Address for MCP clients. |
+| `admin_listen` | unset | Separate address for `/metrics` and `/healthz`. If unset they are served on `listen`. |
+| `public_url` | required | Origin clients use (no path). Resource identifiers derive from it. |
+| `auth.issuer` | required | The only accepted `iss`. |
+| `auth.jwks_url` | | JWKS of the issuer. RS256 and ES256 (P-256) keys are used. |
+| `auth.jwks_cache_ttl` | `10m` | How long fetched keys are used before refetching. |
+| `auth.jwks_min_refresh_interval` | `30s` | Minimum time between fetches triggered by an unknown key id. |
+| `auth.static_keys[]` | | `kid`, `algorithm` (`HS256`, `RS256`, `ES256`), and `secret` or `public_key_file`. HS256 is for development. |
+| `auth.leeway` | `0` | Clock skew tolerated on `exp` and `nbf`. |
+| `auth.extra_audiences` | none | Audiences accepted besides each route's resource URL. |
+| `auth.authorization_servers` | `[issuer]` | Advertised in the resource metadata. |
+| `auth.required_scopes` | none | Scopes every token must carry. |
+| `auth.scopes_supported` | none | Advertised in the resource metadata. |
+| `auth.claims.agent` | `[client_id, azp]` | Claims tried in order for the agent. |
+| `auth.claims.user` | `sub` | Claim for the user. |
+| `auth.claims.scope` | `scope` | Claim for scopes (space-separated string or array). |
+| `identity_header.disabled` | `false` | Stop sending the identity assertion upstream. |
+| `identity_header.name` | `X-Mcpwho-Identity` | Header name. |
+| `identity_header.ttl` | `1m` | Lifetime of each assertion. |
+| `identity_header.signing_key_file` | unset | PEM ECDSA P-256 private key. If unset, a key is generated at startup and lasts until exit. |
+| `upstreams[].name` | required | Label in audit records and metrics; audience of the identity assertion. |
+| `upstreams[].prefix` | required | Path the upstream is published at, e.g. `/mcp/github`. Exact match; nothing below it is routed. |
+| `upstreams[].url` | required | The upstream MCP endpoint. |
+| `upstreams[].bearer_token` | | The proxy's credential for the upstream. |
+| `upstreams[].headers` | | Other static headers for the upstream. |
+| `upstreams[].response_header_timeout` | `2m` | Time allowed for the upstream to start responding. |
+| `audit.path` | `mcpwho-audit.jsonl` | The audit log. |
+| `audit.log_argument_values` | `false` | Also store raw tool arguments. |
+| `audit.sync` | `false` | `fsync` after every record. |
+| `policy.default` | `allow` | Decision for tool calls no rule mentions: `allow` or `deny`. |
+| `policy.rules[]` | none | `agents` (required), `users`, `upstreams`, `allow`, `deny`: lists of globs. |
+| `policy.rate_limits.per_agent` | none | `{rate, per, burst}`; counts every message of an agent. |
+| `policy.rate_limits.per_user` | none | Counts every message for a user, across agents. |
+| `policy.rate_limits.per_agent_tool` | none | Counts `tools/call` per agent, upstream and tool. |
+| `sessions.ttl` | `24h` | Idle lifetime of a session binding. |
+| `sessions.max` | `100000` | Bindings kept; the least recently used is dropped beyond that. |
+| `sessions.unknown` | `reject` | `reject` or `bind`; see below. |
+| `limits.max_request_bytes` | `1048576` | Largest request body. |
+| `limits.max_inspect_bytes` | `4194304` | Largest JSON response or SSE event read for outcome and filtering. |
+| `metrics.max_agent_labels` | `500` | Distinct `agent` label values before the rest become `other`. |
+| `metrics.max_tool_labels` | `200` | Same for `tool`. |
+| `server.read_header_timeout` | `10s` | |
+| `server.read_timeout` | `30s` | Time allowed for a client to send a request body. |
+| `server.idle_timeout` | `2m` | |
+| `server.shutdown_timeout` | `15s` | Grace period at shutdown; streams still open after it are closed and audited as `cancelled`. |
+| `log.level`, `log.format` | `info`, `json` | Operational log on stderr (`log/slog`). |
+
+### Policy
+
+```yaml
+policy:
+  default: deny
+  rules:
+    - agents: [support-bot]
+      allow: [search_*, get_*]
+      deny: [get_secret]
+    - agents: [hr-agent]
+      users: [alice, hr-*]      # only when acting for these users
+      upstreams: [tickets]      # only on this upstream
+      allow: ["*"]
+```
+
+A rule applies to a call when the agent matches one of `agents` and, if the rule lists them, the user matches `users` and the upstream matches `upstreams`. Among the rules that apply, a matching `deny` wins over any `allow`; a tool no applicable rule mentions gets `policy.default`. In globs, `*` matches any run of characters, including `/` and `.`, and `?` matches one.
+
+Policy governs `tools/call` and filters `tools/list`. Other methods (`resources/read`, `prompts/get`, and the rest) are forwarded and audited but not subject to rules; rate limits `per_agent` and `per_user` apply to everything.
+
+When any rule exists or the default is `deny`, `tools/list` responses are rewritten to drop tools the caller could not call, in JSON responses and in SSE responses alike. If such a response cannot be read (too large, compressed, not JSON), it is not shown: the client gets a 502. A filtered response is re-serialized, so member order may differ from what the upstream sent; an unfiltered one is forwarded untouched.
+
+Rate limits are token buckets: `{rate: 60, per: 1m, burst: 10}` refills one token per second and holds at most ten.
+
+## Audit log
+
+One JSON object per line, one line per authenticated message. Requests that fail authentication are not in the log (they are counted in `mcpwho_auth_failures_total` and written to the operational log), because no identity can be attributed to them and anyone on the network could otherwise grow the log.
+
+| Field | Meaning |
+|---|---|
+| `seq` | Position in the log, from 1. |
+| `time` | When the call finished, UTC, RFC 3339 with nanoseconds. |
+| `request_id` | Random id, also returned in `X-Mcpwho-Request-Id` and as `jti` of the identity assertion. |
+| `upstream` | Name of the upstream. |
+| `protocol_version` | Value of `MCP-Protocol-Version`, if sent. |
+| `kind` | `request`, `notification`, or `response` (a client answering a server-initiated request). |
+| `method` | JSON-RPC method. |
+| `name` | Tool name, resource URI or prompt name, when the method has one. |
+| `rpc_id` | JSON-RPC id as written by the client. |
+| `agent`, `user`, `issuer`, `actors`, `token_id` | The authenticated identity. |
+| `client_declared` | `{name, version, verified: false, source}`; `source` is `request` or, for old revisions, `session` (remembered from `initialize`). |
+| `session_sha256` | SHA-256 of `Mcp-Session-Id` (old revisions). The id itself is a secret and is not stored. |
+| `trace_id` | Trace id from `traceparent`. |
+| `arg_keys` | Top-level keys of `params.arguments`, sorted. |
+| `args_sha256` | SHA-256 of the canonical JSON of `params.arguments`. Equal arguments give equal hashes regardless of key order. |
+| `args` | The arguments themselves; only with `audit.log_argument_values: true`. |
+| `decision` | `allow` or `deny`. |
+| `deny_reason` | `tool_denied`, `tool_not_allowed`, `rate_limit_agent`, `rate_limit_user`, `rate_limit_agent_tool`, `session_unknown`, `session_identity_mismatch`, `audit_unavailable`. |
+| `outcome` | `ok`, `accepted` (notification), `tool_error` (result has `isError`), `rpc_error`, `denied`, `rate_limited`, `invalid`, `upstream_error`, `cancelled`, `incomplete` (stream ended without a response), `unknown` (response not inspected). |
+| `http_status` | Status sent to the client; 499 if the client left before any was sent. |
+| `rpc_error_code` | JSON-RPC error code, from the upstream or from the proxy. |
+| `response_bytes` | Body bytes sent to the client. |
+| `streamed` | The response was SSE. |
+| `tools_hidden` | Tools removed from a `tools/list` response. |
+| `detail` | Short explanation for `invalid` and `upstream_error`. |
+| `duration_ms` | From receiving the request to finishing the response. |
+| `ttfb_ms` | From receiving the request to the first response body byte sent to the client. |
+| `prev_hash` | `hash` of the previous record; 64 zeros for the first. |
+| `hash` | SHA-256, hex, of the record's canonical JSON without the `hash` member. |
+
+Canonical JSON here means: keys sorted, no whitespace, no HTML escaping, number literals as written. Since `prev_hash` is part of what is hashed, each record commits to everything before it. Verification works on the JSON as stored, not on a fixed schema, so records with fields added by a later version still verify.
+
+Response bodies are never recorded. Argument values are not recorded unless enabled.
+
+### Commands
+
+```text
+mcpwho audit verify FILE [--expect-head HASH] [--expect-records N]
+mcpwho audit report FILE [--agent GLOB] [--user GLOB] [--tool GLOB] [--since 24h|RFC3339]
+```
+
+`verify` exits non-zero and names the first bad line if a record was modified, removed, inserted or reordered. `--expect-head` and `--expect-records` compare the log against a head you recorded elsewhere, which is the only way to notice records missing from the end.
+
+`report` prints calls, errors, denials, error rate and p50/p95 duration per agent, user, upstream, method and name, then denials by reason. Durations exclude denied calls; percentiles use the nearest-rank method. It verifies the chain as it reads and reports on the records before the first break.
+
+The proxy logs the head (`records`, `head`) on startup and on shutdown.
+
+## Metrics
+
+Served at `/metrics` (on `admin_listen` if set), along with Go runtime and process metrics.
+
+| Metric | Labels |
+|---|---|
+| `mcpwho_calls_total` | `agent`, `upstream`, `method`, `tool`, `outcome` |
+| `mcpwho_call_duration_seconds` (histogram) | `upstream`, `method`, `outcome` |
+| `mcpwho_denials_total` | `upstream`, `reason` |
+| `mcpwho_auth_failures_total` | `reason` |
+| `mcpwho_in_flight_requests` | `upstream` |
+| `mcpwho_audit_records_total`, `mcpwho_audit_write_errors_total` | |
+
+There is no `user` label; per-user questions are answered from the audit log. `tool` is set only for `tools/call`. Tool names are chosen by callers, so `agent` and `tool` values beyond the configured caps are reported as `other`, and methods outside the protocol's vocabulary are reported as `other` too.
+
+## How this maps to the MCP specification
+
+Written against revision **2026-07-28**, with support for clients on 2025-06-18 and 2025-11-25.
+
+What the specification requires and mcpwho implements:
+
+- **Single POST endpoint.** GET and DELETE were removed in 2026-07-28; mcpwho answers 405 to anything but POST, for every revision.
+- **Mirrored headers.** In 2026-07-28, `Mcp-Method` must mirror the body's `method`, and `Mcp-Name` must mirror `params.name` (`tools/call`, `prompts/get`) or `params.uri` (`resources/read`). A mismatch is HTTP 400 with JSON-RPC error `-32020`; mcpwho treats a missing required header the same way. The body is the source of truth: policy and audit always read the body, whatever the headers or the declared revision say, so sending an older `MCP-Protocol-Version` skips the header check but changes nothing about what is allowed or recorded.
+- **Stateless requests.** 2026-07-28 has no `initialize` and no sessions. The client describes itself per request in `_meta`; mcpwho records that as `client_declared`. `Mcp-Session-Id` is not forwarded for this revision.
+- **Responses.** JSON responses, SSE streams, and `202 Accepted` for notifications are relayed. `X-Accel-Buffering: no` is set on streams. A client closing a stream cancels the upstream request.
+- **Authorization.** mcpwho is the OAuth resource server for each route: it serves RFC 9728 metadata at `/.well-known/oauth-protected-resource<prefix>`, requires the token audience to be the route's own URL (RFC 8707), answers 401 with `resource_metadata` and 403 with `error="insufficient_scope"`, refuses tokens in the query string, and does not pass the client's token through.
+- **Older revisions.** `initialize` and `Mcp-Session-Id` are handled as described under [Sessions](#sessions-in-older-revisions).
+
+What the specification leaves undefined, and mcpwho fills in its own way:
+
+- No semantics for `sub`, `client_id` or `act` in access tokens: mcpwho's mapping is a convention (RFC 9068 for `client_id`/`sub`, RFC 8693 for `act`), not something the spec mandates.
+- No way to tell an upstream who a proxied call is for: `X-Mcpwho-Identity` is a mcpwho invention.
+- No audit log format, no tamper evidence: the record schema above is mcpwho's.
+- No rate limiting, no per-tool authorization model, no error codes for either: the policy language and codes `-32040` to `-32043` are mcpwho's.
+- `clientInfo` is not authenticated by anything in the protocol; mcpwho does not pretend otherwise.
+
+These are local choices and may not interoperate with other gateways.
+
+### Sessions in older revisions
+
+Before 2026-07-28, a client sends `initialize` and the server may answer with an `Mcp-Session-Id` that the client repeats on later requests. When an upstream issues one, mcpwho binds it to the identity (issuer, agent, user) that sent the `initialize`. A later request carrying that session id under any other identity gets 404 with a JSON-RPC error telling the client to initialize again, the same answer as for a session id that does not exist, and is audited as `session_identity_mismatch`. Requests without `MCP-Protocol-Version` are treated as an old revision: the header check is skipped, session binding applies, and policy still reads the body.
+
+Bindings live in memory. After a restart, or behind several replicas without sticky routing, the proxy sees session ids it has no binding for. With `sessions.unknown: reject` (default) those get 404 and the client initializes again. With `bind`, the first identity to present an unknown id becomes its owner, which is more convenient and weaker: whoever shows up first with a stolen id owns it.
+
+Standalone GET streams and DELETE for session termination are not proxied; both get 405. A client on an older revision that depends on a GET stream for server-initiated messages will not receive them through mcpwho.
+
+## Threat model and limitations
+
+What mcpwho is meant to stop:
+
+- A caller without a valid token for this route reaching the upstream at all.
+- An authenticated agent calling a tool it has no rule for, or more often than its limit.
+- An agent hiding what it calls by making the headers disagree with the body, or by sending a body that two parsers read differently.
+- A client's token being replayed against the upstream, or an upstream collecting client tokens.
+- One identity acting inside another identity's session (old revisions).
+- Someone editing or removing audit records in place without it showing.
+
+What it does not do, and what to know before relying on it:
+
+**The hash chain is tamper-evident, not tamper-proof, and only up to a point.** There is no secret in it. Anyone who can write the file can change a record and recompute every hash after it, and the result verifies. Anyone can also cut records off the end; a shorter chain is still a valid chain. Both are detectable only by comparing against a head (`seq` and `hash`) recorded where the attacker cannot reach: ship the log off the host as it is written, or store the head periodically in another system, then use `audit verify --expect-head`. mcpwho does neither for you. It does not sign records, does not anchor heads externally, and does not rotate log files.
+
+**The record is written after the call.** If the process is killed between forwarding a call and appending its record, the call happened and the log does not show it. When an append fails, the proxy refuses further calls with 503 until an append succeeds, but the call whose record failed was already served. There is no write-ahead intent record.
+
+**Identity is only as good as the tokens.** mcpwho does not check revocation, does not call an introspection endpoint, and does not support sender-constrained tokens (DPoP, mTLS). A stolen token works until it expires. With `static_keys` and HS256, anyone holding the secret can mint a token for any agent and user; that mode is for development.
+
+**The actor chain is recorded, not enforced.** Policy matches on agent and user. Nothing checks that the actors in `act` were permitted to delegate.
+
+**Argument hashes are unsalted.** Someone holding the log who can guess a call's arguments can confirm the guess. For arguments with few possible values, the hash reveals the value.
+
+**The proxy must be the only way in.** If the upstream is reachable directly, calls made that way are neither authorized nor recorded. The identity header helps only if the upstream verifies it.
+
+**Policy is about tools.** Resource reads and prompt fetches are audited but not restricted. Server-initiated requests that travel inside an SSE stream (sampling, elicitation) are relayed without being audited individually.
+
+**State is per process.** Rate-limit buckets and session bindings are in memory. Two replicas each allow the full rate.
+
+**Header comparison is byte-exact.** `Mcp-Name` is compared with the body value after trimming whitespace. If a client encodes non-ASCII names in the header in some other form, the request is rejected.
+
+**Large responses are relayed but not understood.** A JSON response or SSE event above `limits.max_inspect_bytes` is forwarded with outcome `unknown` (or refused, for a `tools/list` that needed filtering).
+
+**No TLS.** mcpwho listens on plain HTTP and expects TLS to be terminated in front of it. It sends no CORS headers, so browser-based clients cannot fetch the resource metadata cross-origin. Resource metadata exists only at each route's own path; there is no document at the bare `/.well-known/oauth-protected-resource` unless a route is published at `/`.
+
+**Not measured.** There are no benchmarks. The proxy parses every request body and, for JSON responses, reads the whole response before sending it; the cost of that has not been quantified.
+
+**Not yet tested against real clients and servers.** The tests use a fake upstream written for this project against the behaviour described in the specification. Interoperability with the official SDKs and with deployed MCP servers is unverified.
+
+## Related projects
+
+General-purpose MCP gateways already exist: IBM's ContextForge, agentgateway, and the MCP gateways from Docker and Microsoft, among others. They cover much more ground than this project does, including server registries and discovery, protocol translation, federation, tool aggregation, and management interfaces. If you need a gateway, look at those first.
+
+mcpwho is narrower. It does one thing: establish, from validated tokens, which agent called which tool for which user, and keep a record of it that can be checked. It does not aggregate or federate servers, translate protocols, or manage anything. It can sit behind or in front of a gateway. No comparison of features or performance with those projects has been made here, and none is claimed.
+
+## Development
+
+```sh
+make test    # go test -race ./...
+make lint    # gofmt check and go vet
+make build   # bin/mcpwho
+make demo
+```
+
+The tests use `httptest` servers only; they need no network access and no credentials. Design decisions and their trade-offs are in [`docs/design.md`](docs/design.md).
+
+Layout:
+
+```text
+cmd/mcpwho            entry point
+internal/auth         token validation, RFC 9728 metadata, WWW-Authenticate
+internal/jwks         JWKS parsing and cached fetching
+internal/identity     identity from claims; the signed assertion for upstreams
+internal/mcp          JSON-RPC envelope, mirrored headers, SSE, tools/list filtering
+internal/policy       tool rules and token buckets
+internal/audit        record, hash chain, verify, report
+internal/session      session-to-identity binding for old revisions
+internal/proxy        the HTTP handler
+internal/metrics      Prometheus collectors
+internal/config       YAML configuration
+internal/app          wiring and server lifecycle
+internal/cli          commands
+internal/testserver   fake MCP server used by tests and the demo
+examples/             demo configuration, script and fake server binary
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE).

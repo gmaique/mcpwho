@@ -21,8 +21,8 @@ type ResourceMetadata struct {
 }
 
 // MetadataURL returns where the metadata for resource is published. RFC 9728
-// section 3.1 inserts the well-known segment between the host and the path
-// of the resource identifier.
+// inserts the well-known segment between the host and the path of the
+// resource identifier.
 func MetadataURL(resource string) (string, error) {
 	u, err := url.Parse(resource)
 	if err != nil {

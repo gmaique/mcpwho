@@ -479,9 +479,8 @@ func (p *Proxy) checkSession(c *call, r *http.Request) bool {
 		binding, _ = p.opts.Sessions.Bind(c.route.Name, sessionID, session.Binding{Principal: c.id.Key()})
 		known = true
 	}
-	// Unknown and foreign sessions get the same 404 the older revisions
-	// define for an expired session, so a caller probing session ids learns
-	// nothing about which ones exist.
+	// Unknown and foreign sessions get the same answer, so a caller probing
+	// session ids learns nothing about which ones exist.
 	const message = "session not found; initialize again"
 	if !known {
 		p.deny(c, http.StatusNotFound, mcp.CodeSessionNotFound, message, ReasonSessionUnknown, audit.OutcomeDenied, 0)
