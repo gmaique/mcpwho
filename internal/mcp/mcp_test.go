@@ -190,6 +190,12 @@ func TestCheckHeaders(t *testing.T) {
 		{name: "surrounding whitespace", msg: call, headers: map[string]string{HeaderMethod: " tools/call ", HeaderName: "search"}},
 		{name: "method without name needs no Mcp-Name", msg: list, headers: map[string]string{HeaderMethod: "tools/list"}},
 		{name: "resource uri", msg: read, headers: map[string]string{HeaderMethod: "resources/read", HeaderName: "file:///a b"}},
+		{name: "non-ASCII name in the Base64 form", msg: &Message{Kind: KindRequest, Method: "tools/call", Name: "búsqueda"},
+			headers: map[string]string{HeaderMethod: "tools/call", HeaderName: "=?base64?YsO6c3F1ZWRh?="}},
+		{name: "ASCII name sent in the Base64 form", msg: call, headers: map[string]string{HeaderMethod: "tools/call", HeaderName: "=?base64?c2VhcmNo?="}},
+		{name: "Base64 form naming another tool", msg: call, headers: map[string]string{HeaderMethod: "tools/call", HeaderName: "=?base64?ZGVsZXRl?="}, wantErr: true},
+		{name: "Base64 form with invalid content", msg: call, headers: map[string]string{HeaderMethod: "tools/call", HeaderName: "=?base64?%%%?="}, wantErr: true},
+		{name: "uppercase marker is not the Base64 form", msg: call, headers: map[string]string{HeaderMethod: "tools/call", HeaderName: "=?BASE64?c2VhcmNo?="}, wantErr: true},
 		{name: "method differs", msg: call, headers: map[string]string{HeaderMethod: "tools/list", HeaderName: "search"}, wantErr: true},
 		{name: "name differs", msg: call, headers: map[string]string{HeaderMethod: "tools/call", HeaderName: "delete"}, wantErr: true},
 		{name: "name differs by case", msg: call, headers: map[string]string{HeaderMethod: "tools/call", HeaderName: "Search"}, wantErr: true},
@@ -374,7 +380,7 @@ func TestFilterTools(t *testing.T) {
 
 func TestErrorBody(t *testing.T) {
 	got := string(ErrorBody(json.RawMessage(`"a"`), CodePolicyDenied, "no", map[string]any{"reason": "tool_denied"}))
-	want := `{"error":{"code":-32040,"data":{"reason":"tool_denied"},"message":"no"},"id":"a","jsonrpc":"2.0"}`
+	want := `{"error":{"code":-31040,"data":{"reason":"tool_denied"},"message":"no"},"id":"a","jsonrpc":"2.0"}`
 	if got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
 	}

@@ -97,7 +97,7 @@ Www-Authenticate: Bearer resource_metadata="http://127.0.0.1:18080/.well-known/o
 {"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"verified: agent=support-bot user=alice issuer=https://idp.example.com","type":"text"}]}}
 
 == support-bot (for alice) calls delete_record: not on its allow list
-{"error":{"code":-32040,"data":{"reason":"tool_not_allowed","request_id":"b4ff16b2ba7c9f604f2469a6c523bbb3"},"message":"tool \"delete_record\" is not permitted for this client"},"id":1,"jsonrpc":"2.0"}
+{"error":{"code":-31040,"data":{"reason":"tool_not_allowed","request_id":"b4ff16b2ba7c9f604f2469a6c523bbb3"},"message":"tool \"delete_record\" is not permitted for this client"},"id":1,"jsonrpc":"2.0"}
 
 == ide-agent (for bob, via planner) calls whoami
 {"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"verified: agent=ide-agent user=bob issuer=https://idp.example.com actors=ide-agent,planner","type":"text"}]}}
@@ -121,7 +121,7 @@ data: {"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"liftoff","type":"tex
 {"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"the tool failed on purpose","type":"text"}],"isError":true}}
 
 == ide-agent (for bob) calls delete_record: explicitly denied
-{"error":{"code":-32040,"data":{"reason":"tool_denied","request_id":"4049792da2f4d8359c6674099f9dfebb"},"message":"tool \"delete_record\" is not permitted for this client"},"id":1,"jsonrpc":"2.0"}
+{"error":{"code":-31040,"data":{"reason":"tool_denied","request_id":"4049792da2f4d8359c6674099f9dfebb"},"message":"tool \"delete_record\" is not permitted for this client"},"id":1,"jsonrpc":"2.0"}
 
 == header says echo, body says delete_record: rejected with -32020
 {"error":{"code":-32020,"message":"Mcp-Name header does not match the body target"},"id":1,"jsonrpc":"2.0"}
@@ -129,11 +129,11 @@ data: {"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"liftoff","type":"tex
 == support-bot calls echo three more times: the per-agent-and-tool bucket holds 3
 {"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"call 2","type":"text"}]}}
 {"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"call 3","type":"text"}]}}
-{"error":{"code":-32041,"data":{"reason":"rate_limit_agent_tool","request_id":"d05bdf4aa849f1e3979dbb0d3f926932","retry_after_seconds":59},"message":"rate limit exceeded"},"id":1,"jsonrpc":"2.0"}
+{"error":{"code":-31041,"data":{"reason":"rate_limit_agent_tool","request_id":"d05bdf4aa849f1e3979dbb0d3f926932","retry_after_seconds":59},"message":"rate limit exceeded"},"id":1,"jsonrpc":"2.0"}
 
 == old revision (2025-06-18): ide-agent opens a session, support-bot tries to reuse it
 ide-agent:   {"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"5","type":"text"}]}} (HTTP 200)
-support-bot: {"error":{"code":-32042,"data":{"reason":"session_identity_mismatch","request_id":"e6a0588eb24977f40e16463182d5f987"},"message":"session not found; initialize again"},"id":1,"jsonrpc":"2.0"} (HTTP 404)
+support-bot: {"error":{"code":-31042,"data":{"reason":"session_identity_mismatch","request_id":"e6a0588eb24977f40e16463182d5f987"},"message":"session not found; initialize again"},"id":1,"jsonrpc":"2.0"} (HTTP 404)
 
 == metrics (the user is never a label)
 mcpwho_auth_failures_total{reason="missing_token"} 1
@@ -156,7 +156,7 @@ mcpwho_denials_total{reason="tool_denied",upstream="demo"} 1
 mcpwho_denials_total{reason="tool_not_allowed",upstream="demo"} 1
 
 == one audit record
-{"seq":4,"time":"2026-12-22T13:15:30.649571Z","request_id":"b4ff16b2ba7c9f604f2469a6c523bbb3","upstream":"demo","protocol_version":"2026-07-28","kind":"request","method":"tools/call","name":"delete_record","rpc_id":"1","agent":"support-bot","user":"alice","issuer":"https://idp.example.com","token_id":"9411b6dbb2ad6fdeb1bf9582","arg_keys":["id"],"args_sha256":"8aa5b6751d68bd72901cea96bbbddca8624efa387d5442a63197d5fedb2b693d","decision":"deny","deny_reason":"tool_not_allowed","outcome":"denied","http_status":200,"rpc_error_code":-32040,"response_bytes":201,"duration_ms":0.13,"ttfb_ms":0.13,"prev_hash":"c68c2698224b2b7f8574ad7865e41f15316870f658d9c8df027f793cff24fa6f","hash":"8b2750e8c1aa280c6898ebf15737b33d61a112d7b030462c1b63d4e2af14182c"}
+{"seq":4,"time":"2026-12-22T13:15:30.649571Z","request_id":"b4ff16b2ba7c9f604f2469a6c523bbb3","upstream":"demo","protocol_version":"2026-07-28","kind":"request","method":"tools/call","name":"delete_record","rpc_id":"1","agent":"support-bot","user":"alice","issuer":"https://idp.example.com","token_id":"9411b6dbb2ad6fdeb1bf9582","arg_keys":["id"],"args_sha256":"8aa5b6751d68bd72901cea96bbbddca8624efa387d5442a63197d5fedb2b693d","decision":"deny","deny_reason":"tool_not_allowed","outcome":"denied","http_status":200,"rpc_error_code":-31040,"response_bytes":201,"duration_ms":0.13,"ttfb_ms":0.13,"prev_hash":"c68c2698224b2b7f8574ad7865e41f15316870f658d9c8df027f793cff24fa6f","hash":"8b2750e8c1aa280c6898ebf15737b33d61a112d7b030462c1b63d4e2af14182c"}
 
 == mcpwho audit verify
 OK  records=15  head=f627ecb8f32314bbee2b75f1f486cba27559783450535e68b1115452b26ff65e
@@ -268,13 +268,13 @@ The upstream gets the credential configured for it (`bearer_token` or `headers`)
 | Malformed JSON-RPC, batch, duplicate keys | 400 | `-32700` or `-32600` |
 | Request body over `limits.max_request_bytes` | 413 | `-32600` |
 | Header/body mismatch (2026-07-28) | 400 | `-32020` |
-| Tool not permitted | 200 | `-32040`, `data.reason` = `tool_denied` or `tool_not_allowed` |
-| Rate limited | 429, `Retry-After` | `-32041`, `data.reason` names the bucket |
-| Unknown or foreign session (old revisions) | 404 | `-32042` |
-| Upstream unreachable, or it rejected the proxy's credential | 502 | `-32043` |
-| Audit log cannot be written | 503 | `-32043` |
+| Tool not permitted | 200 | `-31040`, `data.reason` = `tool_denied` or `tool_not_allowed` |
+| Rate limited | 429, `Retry-After` | `-31041`, `data.reason` names the bucket |
+| Unknown or foreign session (old revisions) | 404 | `-31042` |
+| Upstream unreachable, or it rejected the proxy's credential | 502 | `-31043` |
+| Audit log cannot be written | 503 | `-31043` |
 
-A policy denial is HTTP 200 with a JSON-RPC error on purpose: a 403 would look like an OAuth scope problem and send clients into re-authorization. Codes `-32040` to `-32043` are mcpwho's own, from the range JSON-RPC reserves for implementation-defined errors. They were chosen without checking every code the MCP specification assigns in that range, other than `-32020`; treat them as provisional. Every response carries `X-Mcpwho-Request-Id`, which is the `request_id` of the audit record.
+A policy denial is HTTP 200 with a JSON-RPC error on purpose: a 403 would look like an OAuth scope problem and send clients into re-authorization. Codes `-31040` to `-31043` are mcpwho's own. They sit outside the JSON-RPC reserved range on purpose: MCP 2026-07-28 reserves `-32020` to `-32099` for the specification and forbids implementations from emitting codes there that it does not define. Every response carries `X-Mcpwho-Request-Id`, which is the `request_id` of the audit record.
 
 Duplicate object keys, and member names that differ from the expected ones only by letter case, are rejected. The proxy decides policy on its reading of the body and the upstream parses the same bytes with a different parser; a body like `{"name":"read","name":"delete"}` must not be read one way here and another way there.
 
@@ -440,7 +440,7 @@ What the specification leaves undefined, and mcpwho fills in its own way:
 - No semantics for `sub`, `client_id` or `act` in access tokens: mcpwho's mapping is a convention (RFC 9068 for `client_id`/`sub`, RFC 8693 for `act`), not something the spec mandates.
 - No way to tell an upstream who a proxied call is for: `X-Mcpwho-Identity` is a mcpwho invention.
 - No audit log format, no tamper evidence: the record schema above is mcpwho's.
-- No rate limiting and no per-tool authorization model: the policy language and codes `-32040` to `-32043` are mcpwho's.
+- No rate limiting and no per-tool authorization model: the policy language and codes `-31040` to `-31043` are mcpwho's.
 - `clientInfo` is not authenticated by anything in the protocol; mcpwho does not pretend otherwise.
 
 These are local choices and may not interoperate with other gateways.
@@ -482,7 +482,7 @@ What it does not do, and what to know before relying on it:
 
 **State is per process.** Rate-limit buckets and session bindings are in memory. Two replicas each allow the full rate.
 
-**Header comparison is byte-exact.** `Mcp-Name` is compared with the body value after trimming whitespace. If a client encodes non-ASCII names in the header in some other form, the request is rejected.
+**Header comparison.** `Mcp-Name` is compared with the body value after trimming whitespace. A value in the specification's Base64 form (`=?base64?...?=`, used for names that are not plain ASCII) is decoded first; anything else is compared as sent, with no Unicode normalization.
 
 **Large responses are relayed but not understood.** A JSON response or SSE event above `limits.max_inspect_bytes` is forwarded with outcome `unknown` (or refused, for a `tools/list` that needed filtering).
 

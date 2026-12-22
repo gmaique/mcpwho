@@ -43,10 +43,10 @@ const (
 	CodeParseError      = -32700
 	CodeInvalidRequest  = -32600
 	CodeHeaderMismatch  = -32020
-	CodePolicyDenied    = -32040
-	CodeRateLimited     = -32041
-	CodeSessionNotFound = -32042
-	CodeUpstreamFailure = -32043
+	CodePolicyDenied    = -31040
+	CodeRateLimited     = -31041
+	CodeSessionNotFound = -31042
+	CodeUpstreamFailure = -31043
 )
 
 // Kind is the JSON-RPC message type of a request body.

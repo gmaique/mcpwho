@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -30,7 +31,9 @@ func HasSessions(revision string) bool { return !MirrorsHeaders(revision) }
 // body is the source of truth; a header that is missing where the revision
 // requires it is reported the same way as one that disagrees.
 //
-// Values are compared byte for byte after trimming surrounding whitespace.
+// Values are compared after trimming surrounding whitespace. Mcp-Name is decoded
+// first when it uses the Base64 form the specification prescribes for values
+// that are not plain ASCII.
 func CheckHeaders(h http.Header, msg *Message) error {
 	if msg.Kind == KindResponse {
 		return nil
@@ -41,10 +44,36 @@ func CheckHeaders(h http.Header, msg *Message) error {
 	if !namedMethod(msg.Method) {
 		return nil
 	}
-	if got := strings.TrimSpace(h.Get(HeaderName)); got != msg.Name {
+	got := strings.TrimSpace(h.Get(HeaderName))
+	if decoded, ok := decodeName(got); !ok || decoded != msg.Name {
 		return mismatch(HeaderName, got, "target")
 	}
 	return nil
+}
+
+const (
+	base64Prefix = "=?base64?"
+	base64Suffix = "?="
+)
+
+// decodeName returns the value an Mcp-Name header stands for. A value wrapped as
+// =?base64?<data>?= carries the UTF-8 bytes of the name in Base64; the markers are
+// lowercase and exact. Any other value stands for itself. ok is false when the
+// wrapper is present but its content is not valid Base64.
+func decodeName(value string) (string, bool) {
+	if !strings.HasPrefix(value, base64Prefix) || !strings.HasSuffix(value, base64Suffix) ||
+		len(value) < len(base64Prefix)+len(base64Suffix) {
+		return value, true
+	}
+	encoded := value[len(base64Prefix) : len(value)-len(base64Suffix)]
+	decoded, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		decoded, err = base64.RawStdEncoding.DecodeString(encoded)
+	}
+	if err != nil {
+		return "", false
+	}
+	return string(decoded), true
 }
 
 func namedMethod(method string) bool {
