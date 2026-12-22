@@ -1,0 +1,6 @@
+/bin/
+/.demo/
+*.jsonl
+*.pem
+/mcpwho.yaml
+.DS_Store
