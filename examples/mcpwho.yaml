@@ -1,0 +1,36 @@
+# Configuration used by examples/demo.sh. Development only: tokens are
+# verified with a shared HS256 secret instead of an identity provider's JWKS.
+listen: 127.0.0.1:18080
+public_url: http://127.0.0.1:18080
+
+auth:
+  issuer: https://idp.example.com
+  static_keys:
+    - kid: dev
+      algorithm: HS256
+      secret: ${MCPWHO_DEV_SECRET}
+
+upstreams:
+  - name: demo
+    prefix: /mcp/demo
+    url: http://127.0.0.1:19101/mcp
+    bearer_token: ${DEMO_UPSTREAM_TOKEN}
+
+audit:
+  path: demo-audit.jsonl
+
+policy:
+  default: deny
+  rules:
+    - agents: [support-bot]
+      allow: [echo, add, whoami, fail]
+    - agents: [ide-agent]
+      users: [bob]
+      allow: ["*"]
+      deny: ["delete_*"]
+  rate_limits:
+    per_agent_tool: {rate: 1, per: 1m, burst: 3}
+
+log:
+  level: warn
+  format: text

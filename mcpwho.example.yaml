@@ -1,0 +1,135 @@
+# Every key mcpwho understands, with its default where there is one.
+# Unknown keys are rejected at startup.
+
+# Address MCP clients connect to.
+listen: ":8080"
+
+# Optional second listener for /metrics and /healthz. When unset they are
+# served on `listen`, where any client can read them.
+admin_listen: "127.0.0.1:9090"
+
+# Origin clients use to reach the proxy (scheme and host, no path). Each
+# upstream's resource identifier is public_url + prefix, and that is the
+# audience its tokens must carry.
+public_url: https://mcp.example.com
+
+auth:
+  # Required. Tokens from any other issuer are rejected.
+  issuer: https://idp.example.com
+  # Where the issuer publishes its signing keys (RS256 and ES256 accepted).
+  jwks_url: https://idp.example.com/.well-known/jwks.json
+  jwks_cache_ttl: 10m
+  # Minimum time between JWKS fetches triggered by an unknown key id.
+  jwks_min_refresh_interval: 30s
+  # Clock skew tolerated on exp and nbf.
+  leeway: 30s
+  # Audiences accepted in addition to each route's resource URL, for issuers
+  # that cannot mint per-resource audiences. Weakens audience binding.
+  extra_audiences: []
+  # Advertised in the RFC 9728 metadata. Default: [issuer].
+  authorization_servers: [https://idp.example.com]
+  # Scopes every token must carry; a token without them gets 403.
+  required_scopes: [mcp:call]
+  scopes_supported: [mcp:call]
+  claims:
+    # Tried in order; the first non-empty string is the agent. Dotted paths
+    # reach into nested claims (act.sub).
+    agent: [client_id, azp]
+    user: sub
+    scope: scope
+  # Locally held verification keys. HS256 is meant for development: anyone
+  # holding the secret can mint tokens for any agent and user.
+  # static_keys:
+  #   - kid: dev
+  #     algorithm: HS256
+  #     secret: ${MCPWHO_DEV_SECRET}      # at least 32 bytes
+  #   - kid: offline
+  #     algorithm: ES256                  # or RS256
+  #     public_key_file: /etc/mcpwho/idp-public.pem
+
+identity_header:
+  # Set to true to stop sending the signed assertion upstream.
+  disabled: false
+  name: X-Mcpwho-Identity
+  # Lifetime of each assertion.
+  ttl: 1m
+  # PEM ECDSA P-256 private key. Without it a key is generated at startup
+  # and upstreams must re-fetch /.well-known/mcpwho/jwks.json after restarts.
+  signing_key_file: /etc/mcpwho/identity-key.pem
+
+upstreams:
+  - name: github
+    prefix: /mcp/github
+    url: https://github-mcp.internal.example.com/mcp
+    # The proxy's own credential for this upstream. The client's token is
+    # never forwarded. ${NAME} is read from the environment.
+    bearer_token: ${GITHUB_MCP_TOKEN}
+    # Time allowed for the upstream to start responding. Stream length is
+    # not bounded by it.
+    response_header_timeout: 2m
+  - name: tickets
+    prefix: /mcp/tickets
+    url: https://tickets-mcp.internal.example.com/mcp
+    headers:
+      X-Api-Key: ${TICKETS_API_KEY}
+
+audit:
+  path: /var/log/mcpwho/audit.jsonl
+  # Store raw tool arguments in the log. Off by default.
+  log_argument_values: false
+  # fsync after every record.
+  sync: false
+
+policy:
+  # What happens to a tool call no rule mentions: allow or deny.
+  default: deny
+  rules:
+    # Patterns are globs: * matches any run of characters, ? one character.
+    # A rule applies when the agent matches and, if given, the user and the
+    # upstream match too. Across all applicable rules, deny beats allow.
+    - agents: [support-bot]
+      allow: [search_*, get_*]
+      deny: [get_secret]
+    - agents: [hr-agent]
+      users: [alice, hr-*]
+      upstreams: [tickets]
+      allow: ["*"]
+  rate_limits:
+    # Token buckets: `rate` tokens every `per`, holding at most `burst`.
+    # per_agent and per_user count every message; per_agent_tool counts
+    # tools/call per agent, upstream and tool.
+    per_agent: {rate: 600, per: 1m, burst: 100}
+    per_user: {rate: 120, per: 1m, burst: 30}
+    per_agent_tool: {rate: 60, per: 1m, burst: 10}
+
+# Session binding for clients on revisions before 2026-07-28.
+sessions:
+  ttl: 24h
+  max: 100000
+  # A session id the proxy has no record of (after a restart, or created
+  # through another replica): `reject` answers 404 so the client initializes
+  # again; `bind` trusts the first identity that presents it.
+  unknown: reject
+
+limits:
+  max_request_bytes: 1048576
+  # Largest response (or single SSE event) read for outcome and filtering.
+  max_inspect_bytes: 4194304
+
+metrics:
+  # Distinct label values kept before folding the rest into "other".
+  max_agent_labels: 500
+  max_tool_labels: 200
+
+server:
+  read_header_timeout: 10s
+  # Time allowed for a client to send its request body.
+  read_timeout: 30s
+  idle_timeout: 2m
+  # Grace period for requests in flight at shutdown; streams still open
+  # after it are closed and audited as cancelled.
+  shutdown_timeout: 15s
+
+log:
+  level: info   # debug, info, warn, error
+  format: json  # json, text

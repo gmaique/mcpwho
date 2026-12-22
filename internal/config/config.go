@@ -1,0 +1,415 @@
+// Package config loads and validates the YAML configuration.
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Config is the whole configuration file.
+type Config struct {
+	// Listen is the address MCP clients connect to.
+	Listen string `yaml:"listen"`
+	// AdminListen, when set, moves /metrics and /healthz to a separate
+	// listener so they are not reachable by MCP clients.
+	AdminListen string `yaml:"admin_listen"`
+	// PublicURL is the origin clients use to reach the proxy. Resource
+	// identifiers (and therefore expected token audiences) derive from it.
+	PublicURL string `yaml:"public_url"`
+
+	Auth           Auth           `yaml:"auth"`
+	IdentityHeader IdentityHeader `yaml:"identity_header"`
+	Upstreams      []Upstream     `yaml:"upstreams"`
+	Audit          Audit          `yaml:"audit"`
+	Policy         Policy         `yaml:"policy"`
+	Sessions       Sessions       `yaml:"sessions"`
+	Limits         Limits         `yaml:"limits"`
+	Metrics        Metrics        `yaml:"metrics"`
+	Server         Server         `yaml:"server"`
+	Log            Log            `yaml:"log"`
+}
+
+// Auth configures token validation.
+type Auth struct {
+	Issuer                 string        `yaml:"issuer"`
+	JWKSURL                string        `yaml:"jwks_url"`
+	JWKSCacheTTL           time.Duration `yaml:"jwks_cache_ttl"`
+	JWKSMinRefreshInterval time.Duration `yaml:"jwks_min_refresh_interval"`
+	StaticKeys             []StaticKey   `yaml:"static_keys"`
+	Leeway                 time.Duration `yaml:"leeway"`
+	// ExtraAudiences are accepted in addition to each route's own resource
+	// URL, for authorization servers that cannot issue per-resource
+	// audiences.
+	ExtraAudiences       []string `yaml:"extra_audiences"`
+	AuthorizationServers []string `yaml:"authorization_servers"`
+	RequiredScopes       []string `yaml:"required_scopes"`
+	ScopesSupported      []string `yaml:"scopes_supported"`
+	Claims               Claims   `yaml:"claims"`
+}
+
+// StaticKey is a verification key held in the configuration.
+type StaticKey struct {
+	KID           string `yaml:"kid"`
+	Algorithm     string `yaml:"algorithm"`
+	Secret        string `yaml:"secret"`
+	PublicKeyFile string `yaml:"public_key_file"`
+}
+
+// Claims maps token claims to identity fields.
+type Claims struct {
+	Agent []string `yaml:"agent"`
+	User  string   `yaml:"user"`
+	Scope string   `yaml:"scope"`
+}
+
+// IdentityHeader configures the signed assertion sent to upstreams.
+type IdentityHeader struct {
+	Disabled       bool          `yaml:"disabled"`
+	Name           string        `yaml:"name"`
+	TTL            time.Duration `yaml:"ttl"`
+	SigningKeyFile string        `yaml:"signing_key_file"`
+}
+
+// Upstream is one MCP server behind the proxy.
+type Upstream struct {
+	Name   string `yaml:"name"`
+	Prefix string `yaml:"prefix"`
+	URL    string `yaml:"url"`
+	// BearerToken is the proxy's own credential for this upstream.
+	BearerToken string            `yaml:"bearer_token"`
+	Headers     map[string]string `yaml:"headers"`
+	// ResponseHeaderTimeout bounds how long the upstream may take to start
+	// responding. It does not bound the length of a stream.
+	ResponseHeaderTimeout time.Duration `yaml:"response_header_timeout"`
+}
+
+// Audit configures the audit log.
+type Audit struct {
+	Path string `yaml:"path"`
+	// LogArgumentValues stores raw tool arguments. Off by default: arguments
+	// routinely contain personal data and secrets.
+	LogArgumentValues bool `yaml:"log_argument_values"`
+	Sync              bool `yaml:"sync"`
+}
+
+// Policy configures tool access and rate limits.
+type Policy struct {
+	Default    string     `yaml:"default"`
+	Rules      []Rule     `yaml:"rules"`
+	RateLimits RateLimits `yaml:"rate_limits"`
+}
+
+// Rule is one policy rule.
+type Rule struct {
+	Agents    []string `yaml:"agents"`
+	Users     []string `yaml:"users"`
+	Upstreams []string `yaml:"upstreams"`
+	Allow     []string `yaml:"allow"`
+	Deny      []string `yaml:"deny"`
+}
+
+// RateLimits holds the three token buckets.
+type RateLimits struct {
+	PerAgent     *RateLimit `yaml:"per_agent"`
+	PerUser      *RateLimit `yaml:"per_user"`
+	PerAgentTool *RateLimit `yaml:"per_agent_tool"`
+}
+
+// RateLimit is "rate tokens every per, up to burst".
+type RateLimit struct {
+	Rate  float64       `yaml:"rate"`
+	Per   time.Duration `yaml:"per"`
+	Burst int           `yaml:"burst"`
+}
+
+// Sessions configures session binding for pre-2026-07-28 clients.
+type Sessions struct {
+	TTL time.Duration `yaml:"ttl"`
+	Max int           `yaml:"max"`
+	// Unknown is what to do with a session id the proxy has no binding for:
+	// "reject" (answer 404 so the client initializes again) or "bind" (trust
+	// the first identity that presents it).
+	Unknown string `yaml:"unknown"`
+}
+
+// Limits bounds request and inspected response sizes.
+type Limits struct {
+	MaxRequestBytes int64 `yaml:"max_request_bytes"`
+	MaxInspectBytes int   `yaml:"max_inspect_bytes"`
+}
+
+// Metrics bounds label cardinality.
+type Metrics struct {
+	MaxAgentLabels int `yaml:"max_agent_labels"`
+	MaxToolLabels  int `yaml:"max_tool_labels"`
+}
+
+// Server configures HTTP server timeouts.
+type Server struct {
+	ReadHeaderTimeout time.Duration `yaml:"read_header_timeout"`
+	ReadTimeout       time.Duration `yaml:"read_timeout"`
+	IdleTimeout       time.Duration `yaml:"idle_timeout"`
+	ShutdownTimeout   time.Duration `yaml:"shutdown_timeout"`
+}
+
+// Log configures logging.
+type Log struct {
+	Level  string `yaml:"level"`
+	Format string `yaml:"format"`
+}
+
+// Load reads, expands, defaults and validates the file at path.
+func Load(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("config: read %s: %w", path, err)
+	}
+	cfg, err := Parse(data, os.LookupEnv)
+	if err != nil {
+		return nil, fmt.Errorf("config: %s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+var envRef = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
+// Parse decodes a configuration document. Unknown keys are errors, so a
+// misspelled policy key cannot silently disable a restriction. References of
+// the form ${NAME} in secret-bearing fields are replaced from the
+// environment.
+func Parse(data []byte, lookupEnv func(string) (string, bool)) (*Config, error) {
+	var cfg Config
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil {
+		return nil, fmt.Errorf("decode: %w", err)
+	}
+	if err := cfg.expand(lookupEnv); err != nil {
+		return nil, err
+	}
+	cfg.applyDefaults()
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+func (c *Config) expand(lookupEnv func(string) (string, bool)) error {
+	var missing []string
+	expand := func(s string) string {
+		return envRef.ReplaceAllStringFunc(s, func(ref string) string {
+			name := envRef.FindStringSubmatch(ref)[1]
+			value, ok := lookupEnv(name)
+			if !ok {
+				missing = append(missing, name)
+			}
+			return value
+		})
+	}
+	for i := range c.Auth.StaticKeys {
+		c.Auth.StaticKeys[i].Secret = expand(c.Auth.StaticKeys[i].Secret)
+	}
+	for i := range c.Upstreams {
+		c.Upstreams[i].BearerToken = expand(c.Upstreams[i].BearerToken)
+		for name, value := range c.Upstreams[i].Headers {
+			c.Upstreams[i].Headers[name] = expand(value)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("environment variables not set: %s", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+func (c *Config) applyDefaults() {
+	def := func(d *time.Duration, v time.Duration) {
+		if *d == 0 {
+			*d = v
+		}
+	}
+	if c.Listen == "" {
+		c.Listen = ":8080"
+	}
+	c.PublicURL = strings.TrimRight(c.PublicURL, "/")
+	def(&c.Auth.JWKSCacheTTL, 10*time.Minute)
+	def(&c.Auth.JWKSMinRefreshInterval, 30*time.Second)
+	if len(c.Auth.AuthorizationServers) == 0 && c.Auth.Issuer != "" {
+		c.Auth.AuthorizationServers = []string{c.Auth.Issuer}
+	}
+	if len(c.Auth.Claims.Agent) == 0 {
+		c.Auth.Claims.Agent = []string{"client_id", "azp"}
+	}
+	if c.Auth.Claims.User == "" {
+		c.Auth.Claims.User = "sub"
+	}
+	if c.Auth.Claims.Scope == "" {
+		c.Auth.Claims.Scope = "scope"
+	}
+	if c.IdentityHeader.Name == "" {
+		c.IdentityHeader.Name = "X-Mcpwho-Identity"
+	}
+	def(&c.IdentityHeader.TTL, time.Minute)
+	for i := range c.Upstreams {
+		u := &c.Upstreams[i]
+		if u.Prefix != "/" {
+			u.Prefix = strings.TrimRight(u.Prefix, "/")
+		}
+		def(&u.ResponseHeaderTimeout, 2*time.Minute)
+	}
+	if c.Audit.Path == "" {
+		c.Audit.Path = "mcpwho-audit.jsonl"
+	}
+	if c.Policy.Default == "" {
+		c.Policy.Default = "allow"
+	}
+	def(&c.Sessions.TTL, 24*time.Hour)
+	if c.Sessions.Max == 0 {
+		c.Sessions.Max = 100_000
+	}
+	if c.Sessions.Unknown == "" {
+		c.Sessions.Unknown = "reject"
+	}
+	if c.Limits.MaxRequestBytes == 0 {
+		c.Limits.MaxRequestBytes = 1 << 20
+	}
+	if c.Limits.MaxInspectBytes == 0 {
+		c.Limits.MaxInspectBytes = 4 << 20
+	}
+	if c.Metrics.MaxAgentLabels == 0 {
+		c.Metrics.MaxAgentLabels = 500
+	}
+	if c.Metrics.MaxToolLabels == 0 {
+		c.Metrics.MaxToolLabels = 200
+	}
+	def(&c.Server.ReadHeaderTimeout, 10*time.Second)
+	def(&c.Server.ReadTimeout, 30*time.Second)
+	def(&c.Server.IdleTimeout, 2*time.Minute)
+	def(&c.Server.ShutdownTimeout, 15*time.Second)
+	if c.Log.Level == "" {
+		c.Log.Level = "info"
+	}
+	if c.Log.Format == "" {
+		c.Log.Format = "json"
+	}
+}
+
+func (c *Config) validate() error {
+	var problems []string
+	add := func(format string, args ...any) {
+		problems = append(problems, fmt.Sprintf(format, args...))
+	}
+
+	if err := absoluteURL(c.PublicURL); err != nil {
+		add("public_url: %v", err)
+	} else if u, _ := url.Parse(c.PublicURL); u.Path != "" {
+		add("public_url: must be an origin without a path, got %q", c.PublicURL)
+	}
+
+	if c.Auth.Issuer == "" {
+		add("auth.issuer: required")
+	}
+	if c.Auth.JWKSURL == "" && len(c.Auth.StaticKeys) == 0 {
+		add("auth: set jwks_url or static_keys")
+	}
+	if c.Auth.JWKSURL != "" {
+		if err := absoluteURL(c.Auth.JWKSURL); err != nil {
+			add("auth.jwks_url: %v", err)
+		}
+	}
+	for i, k := range c.Auth.StaticKeys {
+		switch k.Algorithm {
+		case "HS256":
+			if k.Secret == "" {
+				add("auth.static_keys[%d]: HS256 needs secret", i)
+			}
+		case "RS256", "ES256":
+			if k.PublicKeyFile == "" {
+				add("auth.static_keys[%d]: %s needs public_key_file", i, k.Algorithm)
+			}
+		default:
+			add("auth.static_keys[%d]: algorithm must be HS256, RS256 or ES256", i)
+		}
+	}
+
+	if len(c.Upstreams) == 0 {
+		add("upstreams: at least one is required")
+	}
+	names, prefixes := map[string]bool{}, map[string]bool{}
+	for i, u := range c.Upstreams {
+		if u.Name == "" {
+			add("upstreams[%d].name: required", i)
+		}
+		if names[u.Name] {
+			add("upstreams[%d].name: %q is used twice", i, u.Name)
+		}
+		names[u.Name] = true
+		if !strings.HasPrefix(u.Prefix, "/") {
+			add("upstreams[%d].prefix: must start with /", i)
+		}
+		if strings.HasPrefix(u.Prefix, "/.well-known") || u.Prefix == "/metrics" || u.Prefix == "/healthz" {
+			add("upstreams[%d].prefix: %q is reserved", i, u.Prefix)
+		}
+		if prefixes[u.Prefix] {
+			add("upstreams[%d].prefix: %q is used twice", i, u.Prefix)
+		}
+		prefixes[u.Prefix] = true
+		if err := absoluteURL(u.URL); err != nil {
+			add("upstreams[%d].url: %v", i, err)
+		}
+		for name := range u.Headers {
+			if http.CanonicalHeaderKey(name) == http.CanonicalHeaderKey(c.IdentityHeader.Name) {
+				add("upstreams[%d].headers: %q is the identity header", i, name)
+			}
+		}
+		if u.BearerToken != "" {
+			for name := range u.Headers {
+				if http.CanonicalHeaderKey(name) == "Authorization" {
+					add("upstreams[%d]: set bearer_token or an Authorization header, not both", i)
+				}
+			}
+		}
+	}
+
+	if c.Policy.Default != "allow" && c.Policy.Default != "deny" {
+		add("policy.default: must be allow or deny")
+	}
+	if c.Sessions.Unknown != "reject" && c.Sessions.Unknown != "bind" {
+		add("sessions.unknown: must be reject or bind")
+	}
+	if c.Log.Format != "json" && c.Log.Format != "text" {
+		add("log.format: must be json or text")
+	}
+	switch c.Log.Level {
+	case "debug", "info", "warn", "error":
+	default:
+		add("log.level: must be debug, info, warn or error")
+	}
+
+	if len(problems) > 0 {
+		return errors.New(strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+func absoluteURL(raw string) error {
+	if raw == "" {
+		return errors.New("required")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return err
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("%q is not an absolute http(s) URL", raw)
+	}
+	return nil
+}
