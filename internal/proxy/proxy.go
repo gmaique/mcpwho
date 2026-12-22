@@ -45,6 +45,11 @@ const (
 	ReasonAuditDown       = "audit_unavailable"
 )
 
+// ReasonOriginNotAllowed labels, in mcpwho_auth_failures_total, a request
+// refused because of its Origin header. Like a failed authentication it is
+// refused before any identity is established, so it is not in the audit log.
+const ReasonOriginNotAllowed = "origin_not_allowed"
+
 // Route is one upstream MCP server and the path it is published under.
 type Route struct {
 	Name   string
@@ -104,7 +109,12 @@ type Options struct {
 	Sessions             *session.Store
 	// BindUnknownSessions accepts a session id the proxy has never seen and
 	// binds it to the first identity presenting it.
-	BindUnknownSessions  bool
+	BindUnknownSessions bool
+	// AllowedOrigins are the web origins whose requests are accepted. A
+	// request with an Origin header that is not among them is refused with
+	// 403; with the list empty that is every request carrying the header. A
+	// request without the header is not affected.
+	AllowedOrigins       []string
 	RequiredScopes       []string
 	AuthorizationServers []string
 	ScopesSupported      []string
@@ -122,6 +132,7 @@ type Options struct {
 type Proxy struct {
 	opts       Options
 	routes     []*Route
+	origins    map[string]struct{}
 	log        *slog.Logger
 	now        func() time.Time
 	auditDown  atomic.Bool
@@ -151,7 +162,37 @@ func New(opts Options) (*Proxy, error) {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	return &Proxy{opts: opts, routes: opts.Routes, log: opts.Logger, now: opts.Now}, nil
+	origins := make(map[string]struct{}, len(opts.AllowedOrigins))
+	for _, raw := range opts.AllowedOrigins {
+		origin, err := mcp.NormalizeOrigin(raw)
+		if err != nil {
+			return nil, fmt.Errorf("proxy: allowed origin: %w", err)
+		}
+		origins[origin] = struct{}{}
+	}
+	return &Proxy{opts: opts, routes: opts.Routes, origins: origins, log: opts.Logger, now: opts.Now}, nil
+}
+
+// originAllowed applies the DNS-rebinding protection the Streamable HTTP
+// transport requires. Clients that are not browsers send no Origin header
+// and pass. A browser always sends one on a cross-origin POST, so a page
+// that reaches the proxy through a rebound name is refused unless its origin
+// was configured. More than one Origin header, or a value that is not an
+// origin (such as "null"), is refused as well.
+func (p *Proxy) originAllowed(r *http.Request) bool {
+	values := r.Header.Values("Origin")
+	if len(values) == 0 {
+		return true
+	}
+	if len(values) > 1 {
+		return false
+	}
+	origin, err := mcp.NormalizeOrigin(strings.TrimSpace(values[0]))
+	if err != nil {
+		return false
+	}
+	_, ok := p.origins[origin]
+	return ok
 }
 
 // Wait blocks until every request being served has written its audit record.
@@ -258,6 +299,13 @@ func (p *Proxy) serveMCP(w http.ResponseWriter, r *http.Request, route *Route) {
 	start := p.now()
 	requestID := newRequestID()
 	w.Header().Set(RequestIDHeader, requestID)
+
+	if !p.originAllowed(r) {
+		p.opts.Metrics.AuthFailure(ReasonOriginNotAllowed)
+		p.log.Info("origin not allowed", "upstream", route.Name, "origin", r.Header.Get("Origin"), "remote", r.RemoteAddr)
+		writeRPCError(w, http.StatusForbidden, nil, mcp.CodeInvalidRequest, "the Origin header names an origin this endpoint does not accept", nil)
+		return
+	}
 
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")

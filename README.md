@@ -4,16 +4,19 @@ An identity-attributing reverse proxy for [Model Context Protocol](https://model
 
 When an agent calls a tool on an MCP server, the server's logs usually say that *a request arrived*. They rarely say which agent sent it, which person that agent was acting for, or whether that pairing was allowed to call that tool. The MCP specification requires OAuth for HTTP transports, but it defines no audit trail, no per-call agent or user identity, and no rate limiting; each server is left to work that out. mcpwho sits in front of one or more MCP servers, authenticates every call, and writes down an answer to "who called what" that can be checked afterwards.
 
+General MCP gateways already exist: agentgateway (a Linux Foundation project), IBM ContextForge, ToolHive, Teleport and Pomerium. They already cover caller authentication and per-tool policy, and agentgateway also does token exchange to the upstream. If you need a gateway in production, use one of those. mcpwho is a small reference implementation of one narrower thing: an audit record that carries the authorization decision and keeps the agent and the end user as separate authenticated fields, in a hash-chained log. It is not being developed as a product. It holds a single static credential per upstream, so it cannot front an upstream that needs each user's own token.
+
 For each call it records the authenticated agent (the OAuth client), the end user (the token subject), the delegation chain if there is one, the method and tool, the argument keys and a hash of the arguments, the policy decision, and the outcome. Records go to an append-only JSONL file in which each line commits to the previous one.
 
-Status: a first version. It is tested against a fake MCP server that lives in this repository, not yet against the official SDKs or third-party servers. See [Limitations](#threat-model-and-limitations) before relying on it.
+Status: a first version. CI runs it only against a fake MCP server that lives in this repository. On 2026-12-22 it was also exercised by hand, outside CI, in front of servers built with the official Python MCP SDK and driven by that SDK's own clients; [what was and was not tested](#what-has-been-tested) is listed below. See [Limitations](#threat-model-and-limitations) before relying on it.
 
 ## What it does
 
 - Validates JWT bearer tokens as an OAuth 2.1 resource server: signature (RS256/ES256 from a JWKS URL, with refresh when a new key id appears), issuer, audience, expiry. Serves RFC 9728 protected resource metadata and answers 401/403 with the `WWW-Authenticate` header MCP clients use for discovery.
 - Derives **agent** from `client_id` (or `azp`), **user** from `sub`, and the **delegation chain** from the RFC 8693 `act` claim. The claim names are configurable.
 - Never forwards the client's token. The upstream receives the proxy's own credential, plus a short-lived ES256-signed JWT (`X-Mcpwho-Identity`) stating who the call is for, which the upstream can verify against the proxy's JWKS.
-- Parses each JSON-RPC message and, for revision 2026-07-28, enforces that the `Mcp-Method` and `Mcp-Name` headers match the body (HTTP 400, JSON-RPC error `-32020` otherwise).
+- Refuses, with 403 and before authentication, any request whose `Origin` header is not in `allowed_origins`. The list is empty by default, so by default every request that carries an `Origin` header is refused; requests without one (anything that is not a browser) are not affected.
+- Parses each JSON-RPC message and, for revision 2026-07-28, enforces that the `Mcp-Method`, `Mcp-Name` and `MCP-Protocol-Version` headers match the body (HTTP 400, JSON-RPC error `-32020` otherwise).
 - Applies per-agent tool allow/deny rules and token-bucket rate limits keyed by agent, by user, and by agent and tool. Hides tools an agent may not call from `tools/list` responses.
 - Relays JSON and SSE responses. SSE is forwarded chunk by chunk with a flush after each. Nothing is held back, with one exception: a `tools/list` stream that policy has to filter is forwarded event by event.
 - Writes one hash-chained audit record per call. `mcpwho audit verify` checks the chain, `mcpwho audit report` aggregates it.
@@ -232,7 +235,9 @@ Because the audience is per route, a token issued for `/mcp/github` is rejected 
 
 ### What the upstream receives
 
-The client's `Authorization` header stops at the proxy, along with cookies and every header not on a short allowlist (`Accept`, `Content-Type`, the `MCP-*`/`Mcp-*` protocol headers, `Last-Event-ID`, W3C trace headers, `User-Agent`). The request body is forwarded byte for byte. The query string is not forwarded.
+The client's `Authorization` header stops at the proxy, along with cookies, `Origin` and every other header that is not on this allowlist: `Accept`, `Content-Type`, `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, every header whose name is `Mcp-Param-` followed by a parameter name (the prefix is matched without regard to case, the value is not changed), `Last-Event-ID`, `Traceparent`, `Tracestate`, `Baggage`, `User-Agent`, and `Mcp-Session-Id` for revisions before 2026-07-28 only. The request body is forwarded byte for byte. The query string is not forwarded.
+
+`Mcp-Param-*` headers mirror tool parameters that a server marked with `x-mcp-header`. mcpwho does not know the tool schemas, so it neither checks these headers against the body nor uses them for anything; it forwards them, as the specification requires of an intermediary that does not recognize them, and the upstream validates them.
 
 The upstream gets the credential configured for it (`bearer_token` or `headers`), and `X-Mcpwho-Identity`, a JWT signed by the proxy:
 
@@ -259,6 +264,7 @@ The upstream gets the credential configured for it (`bearer_token` or `headers`)
 
 | Situation | HTTP | Body |
 |---|---|---|
+| `Origin` header not in `allowed_origins` | 403, no `WWW-Authenticate` | JSON-RPC error |
 | No token | 401, `WWW-Authenticate: Bearer resource_metadata="…"` | JSON-RPC error |
 | Invalid, expired or wrong-audience token | 401, `error="invalid_token"` | JSON-RPC error |
 | Token lacks a required scope | 403, `error="insufficient_scope"` | JSON-RPC error |
@@ -267,7 +273,7 @@ The upstream gets the credential configured for it (`bearer_token` or `headers`)
 | Not POST | 405, `Allow: POST` | JSON-RPC error |
 | Malformed JSON-RPC, batch, duplicate keys | 400 | `-32700` or `-32600` |
 | Request body over `limits.max_request_bytes` | 413 | `-32600` |
-| Header/body mismatch (2026-07-28) | 400 | `-32020` |
+| `Mcp-Method`, `Mcp-Name` or `MCP-Protocol-Version` header disagrees with the body (2026-07-28) | 400 | `-32020` |
 | Tool not permitted | 200 | `-31040`, `data.reason` = `tool_denied` or `tool_not_allowed` |
 | Rate limited | 429, `Retry-After` | `-31041`, `data.reason` names the bucket |
 | Unknown or foreign session (old revisions) | 404 | `-31042` |
@@ -287,6 +293,7 @@ Duplicate object keys, and member names that differ from the expected ones only 
 | `listen` | `:8080` | Address for MCP clients. |
 | `admin_listen` | unset | Separate address for `/metrics` and `/healthz`. If unset they are served on `listen`. |
 | `public_url` | required | Origin clients use (no path). Resource identifiers derive from it. |
+| `allowed_origins` | none | Web origins (`scheme://host[:port]`) accepted in the `Origin` header of requests to MCP endpoints. Scheme and host are compared without regard to case; no wildcards. A request whose `Origin` is not listed gets 403. With the default empty list, every request carrying an `Origin` header is refused. Requests without the header are unaffected. |
 | `auth.issuer` | required | The only accepted `iss`. |
 | `auth.jwks_url` | | JWKS of the issuer. RS256 and ES256 (P-256) keys are used. |
 | `auth.jwks_cache_ttl` | `10m` | How long fetched keys are used before refetching. |
@@ -378,7 +385,7 @@ One JSON object per line, one line per authenticated message. Requests that fail
 | `args` | The arguments themselves; only with `audit.log_argument_values: true`. |
 | `decision` | `allow` or `deny`. |
 | `deny_reason` | `tool_denied`, `tool_not_allowed`, `rate_limit_agent`, `rate_limit_user`, `rate_limit_agent_tool`, `session_unknown`, `session_identity_mismatch`, `audit_unavailable`. |
-| `outcome` | `ok`, `accepted` (notification), `tool_error` (result has `isError`), `rpc_error`, `denied`, `rate_limited`, `invalid`, `upstream_error`, `cancelled`, `incomplete` (stream ended without a response), `unknown` (response not inspected). |
+| `outcome` | `ok`, `accepted` (notification), `input_required` (the result's `resultType` is `input_required`: the server asked the client for input and the call has not completed), `tool_error` (result has `isError`), `rpc_error`, `denied`, `rate_limited`, `invalid`, `upstream_error`, `cancelled`, `incomplete` (stream ended without a response), `unknown` (response not inspected). |
 | `http_status` | Status sent to the client; 499 if the client left before any was sent. |
 | `rpc_error_code` | JSON-RPC error code, from the upstream or from the proxy. |
 | `response_bytes` | Body bytes sent to the client. |
@@ -403,7 +410,7 @@ mcpwho audit report FILE [--agent GLOB] [--user GLOB] [--tool GLOB] [--since 24h
 
 `verify` exits non-zero and names the first bad line if a record was modified, removed, inserted or reordered. `--expect-head` and `--expect-records` compare the log against a head you recorded elsewhere, which is the only way to notice records missing from the end.
 
-`report` prints calls, errors, denials, error rate and p50/p95 duration per agent, user, upstream, method and name, then denials by reason. Durations exclude denied calls; percentiles use the nearest-rank method. It verifies the chain as it reads and reports on the records before the first break.
+`report` prints calls, errors, denials, error rate and p50/p95 duration per agent, user, upstream, method and name, then denials by reason. Records with outcome `input_required` are counted in `CALLS` and in a column of their own, `INPUT_REQ`, which is printed only when the log has such records; they are not errors and not completed calls. The error rate is over the calls that ran to an answer, so it leaves out denied calls and `input_required` round trips, and so do the durations. Percentiles use the nearest-rank method. It verifies the chain as it reads and reports on the records before the first break.
 
 The proxy logs the head (`records`, `head`) on startup and on shutdown.
 
@@ -420,6 +427,8 @@ Served at `/metrics` (on `admin_listen` if set), along with Go runtime and proce
 | `mcpwho_in_flight_requests` | `upstream` |
 | `mcpwho_audit_records_total`, `mcpwho_audit_write_errors_total` | |
 
+`outcome` takes the same values as the audit record's `outcome`, `input_required` included. `mcpwho_auth_failures_total` counts requests refused before an identity was established: its `reason` is the token problem (`missing_token`, `invalid_token` and so on) or `origin_not_allowed`.
+
 There is no `user` label; per-user questions are answered from the audit log. `tool` is set only for `tools/call`. Tool names are chosen by callers, so `agent` and `tool` values beyond the configured caps are reported as `other`, and methods outside the protocol's vocabulary are reported as `other` too.
 
 ## How this maps to the MCP specification
@@ -429,7 +438,11 @@ Written against revision **2026-07-28**, with support for clients on 2025-06-18 
 What the specification requires and mcpwho implements:
 
 - **Single POST endpoint.** GET and DELETE were removed in 2026-07-28; mcpwho answers 405 to anything but POST, for every revision.
-- **Mirrored headers.** In 2026-07-28, `Mcp-Method` must mirror the body's `method`, and `Mcp-Name` must mirror `params.name` (`tools/call`, `prompts/get`) or `params.uri` (`resources/read`). A mismatch is HTTP 400 with JSON-RPC error `-32020`; mcpwho treats a missing required header the same way. The body is the source of truth: policy and audit always read the body, whatever the headers or the declared revision say, so sending an older `MCP-Protocol-Version` skips the header check but changes nothing about what is allowed or recorded.
+- **Origin validation.** Servers must validate `Origin` against DNS rebinding and answer 403 when it is present and invalid. mcpwho does this on the MCP endpoints with `allowed_origins`, before authentication. The resource metadata and JWKS documents are public and are served whatever the `Origin`.
+- **Mirrored headers.** In 2026-07-28, `Mcp-Method` must mirror the body's `method`, and `Mcp-Name` must mirror `params.name` (`tools/call`, `prompts/get`) or `params.uri` (`resources/read`). A mismatch is HTTP 400 with JSON-RPC error `-32020`; mcpwho treats a missing required header the same way. The body is the source of truth: policy and audit always read the body, whatever the headers or the declared revision say, so sending an older `MCP-Protocol-Version` skips the header checks but changes nothing about what is allowed or recorded.
+- **Protocol version.** In 2026-07-28 the `MCP-Protocol-Version` header must equal `params._meta["io.modelcontextprotocol/protocolVersion"]`. When the body carries that key and the header differs from it (or the value is not a string), mcpwho answers 400 with `-32020` and does not forward. When the body does not carry the key, mcpwho forwards: the specification makes that a malformed request the *server* rejects with `-32602`, it does not ask intermediaries to, and the upstream still sees the request and applies the rule. Revisions 2025-06-18 and 2025-11-25 have no such key and are not checked.
+- **`Mcp-Param-*` headers.** Forwarded unchanged, as an intermediary that does not recognize them must. They are not compared with the body here.
+- **Multi round-trip results.** In 2026-07-28 a server that needs sampling, elicitation or roots answers with a result whose `resultType` is `input_required`, and the client sends the request again with the answers. mcpwho records such a result as outcome `input_required`, not `ok`. Each round trip is its own POST and its own audit record; the records of one logical call are not linked to each other.
 - **Stateless requests.** 2026-07-28 has no `initialize` and no sessions. The client describes itself per request in `_meta`; mcpwho records that as `client_declared`. `Mcp-Session-Id` is not forwarded for this revision.
 - **Responses.** JSON responses, SSE streams, and `202 Accepted` for notifications are relayed. `X-Accel-Buffering: no` is set on streams. A client closing a stream cancels the upstream request.
 - **Authorization.** mcpwho is the OAuth resource server for each route: it serves RFC 9728 metadata at `/.well-known/oauth-protected-resource<prefix>`, requires the token audience to be the route's own URL (RFC 8707), answers 401 with `resource_metadata` and 403 with `error="insufficient_scope"`, refuses tokens in the query string, and does not pass the client's token through.
@@ -470,7 +483,11 @@ What it does not do, and what to know before relying on it:
 
 **The record is written after the call.** If the process is killed between forwarding a call and appending its record, the call happened and the log does not show it. When an append fails, the proxy refuses further calls with 503 until an append succeeds, but the call whose record failed was already served. There is no write-ahead intent record.
 
+**One static credential per upstream.** Every call to an upstream is made with the same configured `bearer_token` or `headers`, whoever the caller is. There is no RFC 8693 token exchange and no per-user credential. An upstream that needs each user's own token (to act as that user against a third-party API, for example) cannot be put behind mcpwho. The upstream learns who the call is for only from `X-Mcpwho-Identity`, and only if it verifies it.
+
 **Identity is only as good as the tokens.** mcpwho does not check revocation, does not call an introspection endpoint, and does not support sender-constrained tokens (DPoP, mTLS). A stolen token works until it expires. With `static_keys` and HS256, anyone holding the secret can mint a token for any agent and user; that mode is for development.
+
+**A machine token is recorded as a user.** `user` is whatever `sub` holds. In a `client_credentials` token there is no end user and `sub` is usually the client itself, so the record shows the client in both `agent` and `user`, and nothing marks that no person was involved. `per_user` rate limits and `users` in policy rules then apply to the client as if it were a person.
 
 **The actor chain is recorded, not enforced.** Policy matches on agent and user. Nothing checks that the actors in `act` were permitted to delegate.
 
@@ -478,25 +495,39 @@ What it does not do, and what to know before relying on it:
 
 **The proxy must be the only way in.** If the upstream is reachable directly, calls made that way are neither authorized nor recorded. The identity header helps only if the upstream verifies it.
 
-**Policy is about tools.** Resource reads and prompt fetches are audited but not restricted. Server-initiated requests that travel inside an SSE stream (sampling, elicitation) are relayed without being audited individually.
+**Policy is about tools.** Resource reads and prompt fetches are audited but not restricted. For revisions before 2026-07-28, server-initiated requests that travel inside an SSE stream (sampling, elicitation) are relayed without being audited individually. In 2026-07-28 those asks arrive as an `input_required` result, which is audited with that outcome; what the server asked for and what the client answered are not recorded, and the retries of one call are separate records.
 
-**State is per process.** Rate-limit buckets and session bindings are in memory. Two replicas each allow the full rate.
+**State is per process: one replica.** Rate-limit buckets and session bindings are in memory. Two replicas each allow the full rate, and a session bound on one is unknown to the other.
 
-**Header comparison.** `Mcp-Name` is compared with the body value after trimming whitespace. A value in the specification's Base64 form (`=?base64?...?=`, used for names that are not plain ASCII) is decoded first; anything else is compared as sent, with no Unicode normalization.
+**Header comparison.** `Mcp-Param-*` headers are forwarded without being compared with the body; that check is left to the upstream, which has the tool schemas. `MCP-Protocol-Version` is compared with the body only when the body carries the `_meta` key. `Mcp-Name` is compared with the body value after trimming whitespace. A value in the specification's Base64 form (`=?base64?...?=`, used for names that are not plain ASCII) is decoded first; anything else is compared as sent, with no Unicode normalization.
 
 **Large responses are relayed but not understood.** A JSON response or SSE event above `limits.max_inspect_bytes` is forwarded with outcome `unknown` (or refused, for a `tools/list` that needed filtering).
 
-**No TLS.** mcpwho listens on plain HTTP and expects TLS to be terminated in front of it. It sends no CORS headers, so browser-based clients cannot fetch the resource metadata cross-origin. Resource metadata exists only at each route's own path; there is no document at the bare `/.well-known/oauth-protected-resource` unless a route is published at `/`.
+**No TLS.** mcpwho listens on plain HTTP and expects TLS to be terminated in front of it. It sends no CORS headers and does not answer preflight requests, so listing an origin in `allowed_origins` stops mcpwho from refusing that origin but does not by itself make a cross-origin browser client work; browser-based clients also cannot fetch the resource metadata cross-origin. Resource metadata exists only at each route's own path; there is no document at the bare `/.well-known/oauth-protected-resource` unless a route is published at `/`.
 
 **Not measured.** There are no benchmarks. The proxy parses every request body and, for JSON responses, reads the whole response before sending it; the cost of that has not been quantified.
 
-**Not yet tested against real clients and servers.** The tests use a fake upstream written for this project against the behaviour described in the specification. Interoperability with the official SDKs and with deployed MCP servers is unverified.
+**Tested against one SDK, by hand.** See [What has been tested](#what-has-been-tested). The automated tests use a fake upstream written for this project against the behaviour described in the specification.
+
+### What has been tested
+
+The automated tests and `make demo` run against the fake MCP server in this repository.
+
+On 2026-12-22 mcpwho was exercised manually, outside CI, in front of servers built with the official Python MCP SDK: `mcp` 1.30.0 speaking protocol 2025-11-25, and `mcp` 2.4.0 speaking 2026-07-28. The clients were the SDK's own. In the four client/server combinations these worked: discovery or `initialize`, `tools/list` filtering, `tools/call`, SSE progress, `resources/read`, a policy denial surfacing as an error in the client, and verification of the audit chain afterwards. That run is not repeated by CI.
+
+Not tested:
+
+- Claude Code or Claude Desktop as clients.
+- A real identity provider (Keycloak, Entra ID, Okta).
+- Tools that use `x-mcp-header` and `Mcp-Param-*` against a real SDK server. Forwarding of those headers is covered only by a unit test against the fake upstream.
+- Load.
+- More than one replica.
 
 ## Related projects
 
-General-purpose MCP gateways already exist: IBM's ContextForge, agentgateway, and the MCP gateways from Docker and Microsoft, among others. They are broader projects than this one. If you need a gateway, look at those first.
+agentgateway (Linux Foundation), IBM ContextForge, ToolHive, Teleport and Pomerium are general MCP gateways. They are broader than this project and cover caller authentication and per-tool policy; agentgateway also exchanges tokens for the upstream. If you need a gateway, use one of those. Docker and Microsoft publish MCP gateways as well; their features were not looked at for this README.
 
-mcpwho is narrower. It does one thing: establish, from validated tokens, which agent called which tool for which user, and keep a record of it that can be checked. It does not aggregate servers, translate protocols, or manage anything. This README makes no statement about what those projects do or do not offer for attribution; their features were not surveyed for it, and no comparison of features or performance is claimed.
+mcpwho does not aggregate servers, translate protocols, or manage anything. It is a reference implementation of one record format and the checks around it, as described at the top. No comparison of features or performance with those projects is claimed beyond the sentence above.
 
 ## Development
 

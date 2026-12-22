@@ -60,8 +60,9 @@ func TestParse(t *testing.T) {
 				`"traceparent":"00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"}}}`,
 			want: Message{
 				Kind: KindRequest, ID: json.RawMessage("1"), Method: "tools/list",
-				Client:      &ClientInfo{Name: "ide", Version: "2.0"},
-				TraceParent: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+				Client:           &ClientInfo{Name: "ide", Version: "2.0"},
+				TraceParent:      "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+				RevisionDeclared: true, Revision: "2026-07-28",
 			},
 		},
 		{name: "empty", body: ``, code: CodeParseError},
@@ -176,6 +177,63 @@ func TestRevisions(t *testing.T) {
 	}
 }
 
+func versioned(revision string) *Message {
+	return &Message{Kind: KindRequest, Method: "tools/list", RevisionDeclared: true, Revision: revision}
+}
+
+func TestParseReadsTheDeclaredProtocolVersion(t *testing.T) {
+	tests := []struct {
+		name     string
+		params   string
+		declared bool
+		revision string
+	}{
+		{name: "string", params: `{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}`, declared: true, revision: "2026-07-28"},
+		{name: "number", params: `{"_meta":{"io.modelcontextprotocol/protocolVersion":20260728}}`, declared: true},
+		{name: "null", params: `{"_meta":{"io.modelcontextprotocol/protocolVersion":null}}`, declared: true},
+		{name: "key absent", params: `{"_meta":{"progressToken":1}}`},
+		{name: "no _meta", params: `{}`},
+		{name: "old revision field outside _meta", params: `{"protocolVersion":"2025-06-18"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			msg, err := Parse([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":` + tt.params + `}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if msg.RevisionDeclared != tt.declared || msg.Revision != tt.revision {
+				t.Errorf("declared = %v, revision = %q; want %v, %q", msg.RevisionDeclared, msg.Revision, tt.declared, tt.revision)
+			}
+		})
+	}
+}
+
+func TestNormalizeOrigin(t *testing.T) {
+	valid := map[string]string{
+		"https://app.example.com":      "https://app.example.com",
+		"HTTPS://App.Example.COM":      "https://app.example.com",
+		"https://app.example.com:443":  "https://app.example.com",
+		"http://app.example.com:80":    "http://app.example.com",
+		"https://app.example.com:8443": "https://app.example.com:8443",
+		"http://localhost:5173":        "http://localhost:5173",
+		"http://[::1]:5173":            "http://[::1]:5173",
+	}
+	for in, want := range valid {
+		if got, err := NormalizeOrigin(in); err != nil || got != want {
+			t.Errorf("NormalizeOrigin(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, in := range []string{
+		"", "null", "*", "app.example.com", "https://", "ftp://app.example.com", "https://app.example.com/",
+		"https://app.example.com/path", "https://app.example.com?x=1", "https://app.example.com#f",
+		"https://user@app.example.com", "https://app.example.com:", "https://a.example.com, https://b.example.com",
+	} {
+		if got, err := NormalizeOrigin(in); err == nil {
+			t.Errorf("NormalizeOrigin(%q) = %q, want an error", in, got)
+		}
+	}
+}
+
 func TestCheckHeaders(t *testing.T) {
 	call := &Message{Kind: KindRequest, Method: "tools/call", Name: "search"}
 	list := &Message{Kind: KindRequest, Method: "tools/list"}
@@ -202,6 +260,18 @@ func TestCheckHeaders(t *testing.T) {
 		{name: "method missing", msg: call, headers: map[string]string{HeaderName: "search"}, wantErr: true},
 		{name: "name missing", msg: call, headers: map[string]string{HeaderMethod: "tools/call"}, wantErr: true},
 		{name: "client response carries no method", msg: &Message{Kind: KindResponse}},
+		{name: "protocol version equal", msg: versioned(RevisionStateless),
+			headers: map[string]string{HeaderProtocolVersion: RevisionStateless, HeaderMethod: "tools/list"}},
+		{name: "protocol version equal after trimming the header", msg: versioned(RevisionStateless),
+			headers: map[string]string{HeaderProtocolVersion: " " + RevisionStateless + " ", HeaderMethod: "tools/list"}},
+		{name: "protocol version differs", msg: versioned("2027-01-01"),
+			headers: map[string]string{HeaderProtocolVersion: RevisionStateless, HeaderMethod: "tools/list"}, wantErr: true},
+		{name: "protocol version in the body is not a string", msg: &Message{Kind: KindRequest, Method: "tools/list", RevisionDeclared: true},
+			headers: map[string]string{HeaderProtocolVersion: RevisionStateless, HeaderMethod: "tools/list"}, wantErr: true},
+		{name: "protocol version in the body, header missing", msg: versioned(RevisionStateless),
+			headers: map[string]string{HeaderMethod: "tools/list"}, wantErr: true},
+		{name: "protocol version absent from the body", msg: list,
+			headers: map[string]string{HeaderProtocolVersion: RevisionStateless, HeaderMethod: "tools/list"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -292,7 +362,14 @@ func TestReadReply(t *testing.T) {
 		matched   bool
 		code      *int
 		toolError bool
+		input     bool
 	}{
+		{name: "input required", data: `{"jsonrpc":"2.0","id":7,"result":{"resultType":"input_required","inputRequests":{}}}`, matched: true, input: true},
+		{name: "complete", data: `{"jsonrpc":"2.0","id":7,"result":{"resultType":"complete","content":[]}}`, matched: true},
+		{name: "complete with a tool error", data: `{"jsonrpc":"2.0","id":7,"result":{"resultType":"complete","isError":true}}`, matched: true, toolError: true},
+		{name: "resultType of the wrong type does not hide a tool error", data: `{"jsonrpc":"2.0","id":7,"result":{"resultType":7,"isError":true}}`, matched: true, toolError: true},
+		{name: "resultType differing by case is not input required", data: `{"jsonrpc":"2.0","id":7,"result":{"resultType":"Input_Required"}}`, matched: true},
+		{name: "input_required inside content is not the result type", data: `{"jsonrpc":"2.0","id":7,"result":{"content":[{"resultType":"input_required"}]}}`, matched: true},
 		{name: "result", data: `{"jsonrpc":"2.0","id":7,"result":{"content":[]}}`, matched: true},
 		{name: "result with spaces around id", data: `{"jsonrpc":"2.0","id": 7 ,"result":{}}`, matched: true},
 		{name: "tool error", data: `{"jsonrpc":"2.0","id":7,"result":{"isError":true,"content":[]}}`, matched: true, toolError: true},
@@ -310,7 +387,7 @@ func TestReadReply(t *testing.T) {
 			if ok != tt.matched {
 				t.Fatalf("matched = %v, want %v", ok, tt.matched)
 			}
-			if !reflect.DeepEqual(reply.ErrorCode, tt.code) || reply.ToolError != tt.toolError {
+			if !reflect.DeepEqual(reply.ErrorCode, tt.code) || reply.ToolError != tt.toolError || reply.InputRequired != tt.input {
 				t.Errorf("reply = %+v", reply)
 			}
 		})

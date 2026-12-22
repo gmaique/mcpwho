@@ -27,7 +27,8 @@ const (
 	HeaderName            = "Mcp-Name"
 	HeaderSessionID       = "Mcp-Session-Id"
 
-	MetaClientInfo = "io.modelcontextprotocol/clientInfo"
+	MetaClientInfo      = "io.modelcontextprotocol/clientInfo"
+	MetaProtocolVersion = "io.modelcontextprotocol/protocolVersion"
 
 	MethodInitialize = "initialize"
 	MethodToolsCall  = "tools/call"
@@ -82,6 +83,11 @@ type Message struct {
 	// initialize, or the _meta entry in stateless revisions.
 	Client      *ClientInfo
 	TraceParent string
+	// RevisionDeclared is set when params._meta carries the
+	// io.modelcontextprotocol/protocolVersion key (revision 2026-07-28 and
+	// later). Revision is its value, or empty when the value is not a string.
+	RevisionDeclared bool
+	Revision         string
 }
 
 // Error is a protocol-level rejection carrying the JSON-RPC code to answer
@@ -235,6 +241,10 @@ func (m *Message) readMeta(params map[string]json.RawMessage) {
 		m.Client = ci
 	}
 	_ = json.Unmarshal(meta["traceparent"], &m.TraceParent)
+	if raw, ok := meta[MetaProtocolVersion]; ok {
+		m.RevisionDeclared = true
+		_ = json.Unmarshal(raw, &m.Revision)
+	}
 }
 
 const maxDeclaredLen = 256

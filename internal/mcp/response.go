@@ -12,7 +12,16 @@ type Reply struct {
 	ErrorCode *int
 	// ToolError is set when a tool result reports isError.
 	ToolError bool
+	// InputRequired is set when the result is an InputRequiredResult
+	// (resultType "input_required", revision 2026-07-28): the server is
+	// asking the client for sampling, elicitation or roots, and the request
+	// has not completed. The client is expected to send it again with the
+	// answers.
+	InputRequired bool
 }
+
+// ResultTypeInputRequired is the resultType of an InputRequiredResult.
+const ResultTypeInputRequired = "input_required"
 
 // ReadReply interprets data as a JSON-RPC response. It returns false when
 // data is something else, such as a notification or a server-to-client
@@ -46,7 +55,15 @@ func ReadReply(data []byte) (Reply, bool) {
 		IsError bool `json:"isError"`
 	}
 	_ = json.Unmarshal(rawResult, &result)
-	return Reply{ToolError: result.IsError}, true
+	reply := Reply{ToolError: result.IsError}
+	// resultType is read by its exact name and separately, so that a value
+	// of the wrong JSON type cannot affect how isError is read.
+	if fields, err := object(rawResult); err == nil {
+		var resultType string
+		_ = json.Unmarshal(fields["resultType"], &resultType)
+		reply.InputRequired = resultType == ResultTypeInputRequired
+	}
+	return reply, true
 }
 
 // FilterTools removes from a tools/list response every tool for which keep

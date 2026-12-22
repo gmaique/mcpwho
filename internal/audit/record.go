@@ -19,8 +19,12 @@ const (
 	DecisionAllow = "allow"
 	DecisionDeny  = "deny"
 
-	OutcomeOK            = "ok"
-	OutcomeAccepted      = "accepted"
+	OutcomeOK       = "ok"
+	OutcomeAccepted = "accepted"
+	// OutcomeInputRequired is a result whose resultType is "input_required":
+	// the server asked the client for more input and the request has not
+	// completed. It is neither a success nor a failure.
+	OutcomeInputRequired = "input_required"
 	OutcomeToolError     = "tool_error"
 	OutcomeRPCError      = "rpc_error"
 	OutcomeDenied        = "denied"

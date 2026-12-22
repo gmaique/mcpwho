@@ -66,6 +66,7 @@ type harnessOptions struct {
 	audit           Appender
 	refuseOnAudit   bool
 	noSigner        bool
+	allowedOrigins  []string
 }
 
 type harness struct {
@@ -152,6 +153,7 @@ func newHarness(t *testing.T, opts harnessOptions) *harness {
 		Metrics:              h.metrics,
 		Sessions:             session.NewStore(time.Hour, 100, nil),
 		BindUnknownSessions:  opts.bindUnknown,
+		AllowedOrigins:       opts.allowedOrigins,
 		RequiredScopes:       opts.requiredScopes,
 		AuthorizationServers: []string{testIssuer},
 		ScopesSupported:      opts.requiredScopes,

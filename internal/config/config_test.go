@@ -188,6 +188,31 @@ func TestValidation(t *testing.T) {
 }
 
 // The shipped configuration files must stay loadable.
+func TestAllowedOrigins(t *testing.T) {
+	cfg, err := Parse([]byte(minimal), env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.AllowedOrigins) != 0 {
+		t.Errorf("allowed_origins defaults to %v, want none", cfg.AllowedOrigins)
+	}
+
+	cfg, err = Parse([]byte(minimal+"allowed_origins: [\"HTTPS://App.Example.com:443\", \"http://localhost:5173\"]\n"), env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(cfg.AllowedOrigins, " "); got != "https://app.example.com http://localhost:5173" {
+		t.Errorf("allowed_origins = %q, want them normalized", got)
+	}
+
+	for _, bad := range []string{"\"*\"", "app.example.com", "https://app.example.com/", "https://app.example.com/app", "\"null\"", "ftp://app.example.com"} {
+		_, err := Parse([]byte(minimal+"allowed_origins: ["+bad+"]\n"), env(nil))
+		if err == nil || !strings.Contains(err.Error(), "allowed_origins[0]") {
+			t.Errorf("allowed_origins: [%s]: err = %v, want it to name allowed_origins[0]", bad, err)
+		}
+	}
+}
+
 func TestShippedConfigurations(t *testing.T) {
 	values := env(map[string]string{
 		"MCPWHO_DEV_SECRET":   strings.Repeat("s", 32),
@@ -227,6 +252,9 @@ func TestReferenceConfigurationValues(t *testing.T) {
 	}
 	if cfg.Upstreams[1].Headers["X-Api-Key"] != "tk" || cfg.Upstreams[0].BearerToken != "gh" {
 		t.Errorf("upstream credentials were not read")
+	}
+	if len(cfg.AllowedOrigins) != 0 {
+		t.Errorf("the reference configuration allows origins %v; the documented default is none", cfg.AllowedOrigins)
 	}
 	if cfg.Auth.Leeway != 30*time.Second || cfg.AdminListen != "127.0.0.1:9090" {
 		t.Errorf("leeway = %v, admin = %q", cfg.Auth.Leeway, cfg.AdminListen)

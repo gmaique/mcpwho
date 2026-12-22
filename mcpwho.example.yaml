@@ -13,6 +13,19 @@ admin_listen: "127.0.0.1:9090"
 # audience its tokens must carry.
 public_url: https://mcp.example.com
 
+# Web origins (scheme://host[:port], nothing after it) whose pages may call the
+# MCP endpoints. This is the Origin check the Streamable HTTP transport
+# requires against DNS rebinding. A request without an Origin header is not
+# affected: clients that are not browsers do not send one. A request whose
+# Origin is not listed gets 403 before authentication. The default is the
+# empty list, under which every request that carries an Origin header is
+# refused; list an origin only if a browser-based client needs it.
+# Scheme and host are compared without regard to case. No wildcards.
+allowed_origins: []
+# allowed_origins:
+#   - https://app.example.com
+#   - http://localhost:5173
+
 auth:
   # Required. Tokens from any other issuer are rejected.
   issuer: https://idp.example.com

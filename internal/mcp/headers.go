@@ -29,7 +29,16 @@ func HasSessions(revision string) bool { return !MirrorsHeaders(revision) }
 
 // CheckHeaders verifies that the mirrored headers agree with the body. The
 // body is the source of truth; a header that is missing where the revision
-// requires it is reported the same way as one that disagrees.
+// requires it is reported the same way as one that disagrees. It is meant
+// for revisions that mirror headers (see MirrorsHeaders); older ones have
+// neither the headers nor the _meta key.
+//
+// MCP-Protocol-Version is compared with the protocolVersion key of
+// params._meta only when the body carries that key. A body without it is
+// malformed under 2026-07-28, but the specification addresses that rejection
+// (-32602) to the server, which still receives the request and applies it;
+// what an intermediary must not do is let a header and a body that disagree
+// through, and that is what is refused here.
 //
 // Values are compared after trimming surrounding whitespace. Mcp-Name is decoded
 // first when it uses the Base64 form the specification prescribes for values
@@ -37,6 +46,9 @@ func HasSessions(revision string) bool { return !MirrorsHeaders(revision) }
 func CheckHeaders(h http.Header, msg *Message) error {
 	if msg.Kind == KindResponse {
 		return nil
+	}
+	if msg.RevisionDeclared && strings.TrimSpace(h.Get(HeaderProtocolVersion)) != msg.Revision {
+		return &Error{Code: CodeHeaderMismatch, Message: HeaderProtocolVersion + " header does not match the protocol version in the body _meta"}
 	}
 	if got := strings.TrimSpace(h.Get(HeaderMethod)); got != msg.Method {
 		return mismatch(HeaderMethod, got, "method")

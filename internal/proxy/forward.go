@@ -8,6 +8,7 @@ import (
 	"mime"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/gmaique/mcpwho/internal/audit"
 	"github.com/gmaique/mcpwho/internal/identity"
@@ -15,9 +16,10 @@ import (
 	"github.com/gmaique/mcpwho/internal/session"
 )
 
-// forwardedHeaders is the complete list of client headers that reach the
-// upstream. It is an allowlist on purpose: Authorization, cookies and
-// anything else a client sends stay at the proxy. Mcp-Session-Id is added
+// forwardedHeaders lists the client headers that reach the upstream by exact
+// name. It is an allowlist on purpose: Authorization, cookies and anything
+// else a client sends stay at the proxy. Two more are forwarded besides this
+// list: every Mcp-Param-* header (see forwardedByPrefix), and Mcp-Session-Id
 // for revisions that have sessions.
 var forwardedHeaders = []string{
 	"Accept",
@@ -30,6 +32,21 @@ var forwardedHeaders = []string{
 	"Tracestate",
 	"Baggage",
 	"User-Agent",
+}
+
+// paramHeaderPrefix marks the headers that mirror tool parameters annotated
+// with x-mcp-header (2026-07-28). The proxy has no tool schemas, so it cannot
+// tell which of them the upstream expects; the specification requires an
+// intermediary that does not recognize one to forward it. The prefix is in
+// the canonical form net/http gives header names, which makes the match
+// case-insensitive.
+const paramHeaderPrefix = "Mcp-Param-"
+
+// forwardedByPrefix reports whether a client header is forwarded because of
+// its prefix rather than its exact name.
+func forwardedByPrefix(name string) bool {
+	canonical := http.CanonicalHeaderKey(name)
+	return len(canonical) > len(paramHeaderPrefix) && strings.HasPrefix(canonical, paramHeaderPrefix)
 }
 
 var hopByHopHeaders = []string{
@@ -98,6 +115,11 @@ func (p *Proxy) upstreamRequest(c *call, r *http.Request, body []byte) (*http.Re
 	}
 	for _, name := range forwardedHeaders {
 		if values := r.Header.Values(name); len(values) > 0 {
+			req.Header[http.CanonicalHeaderKey(name)] = values
+		}
+	}
+	for name, values := range r.Header {
+		if forwardedByPrefix(name) {
 			req.Header[http.CanonicalHeaderKey(name)] = values
 		}
 	}
@@ -353,6 +375,8 @@ func (p *Proxy) recordReply(c *call, reply mcp.Reply) {
 	case reply.ErrorCode != nil:
 		c.rec.Outcome = audit.OutcomeRPCError
 		c.rec.RPCErrorCode = reply.ErrorCode
+	case reply.InputRequired:
+		c.rec.Outcome = audit.OutcomeInputRequired
 	case reply.ToolError:
 		c.rec.Outcome = audit.OutcomeToolError
 	default:

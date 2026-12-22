@@ -1214,3 +1214,254 @@ func TestMalformedRequestsCountAgainstTheRateLimit(t *testing.T) {
 		t.Errorf("record = %+v", rec)
 	}
 }
+
+// Mcp-Param-* headers mirror tool parameters the upstream annotated with
+// x-mcp-header. The proxy does not know the tool schemas, so it has to pass
+// them on: an upstream that expects one and does not get it rejects the call.
+func TestParameterHeadersAreForwarded(t *testing.T) {
+	h := newHarness(t, harnessOptions{policy: allowAll})
+	resp := h.send(request{
+		token: h.token("a", "u"), revision: stateless, body: callBody(1, "echo", `{"text":"hi","region":"eu"}`),
+		headers: map[string]string{
+			"Mcp-Param-Region":   "eu",
+			"mcp-param-greeting": "=?base64?SGVsbG8sIOS4lueVjA==?=",
+			"X-Internal-Secret":  "do-not-forward",
+			"Mcp-Parameter":      "not-a-parameter-header",
+			"Mcp-Param-":         "no-name",
+			"X-Mcp-Param-Region": "prefix-must-be-at-the-start",
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	captured := h.upstream.Requests()
+	if len(captured) != 1 {
+		t.Fatalf("upstream saw %d requests, want 1", len(captured))
+	}
+	got := captured[0].Header
+	if v := got.Values("Mcp-Param-Region"); !slices.Equal(v, []string{"eu"}) {
+		t.Errorf("Mcp-Param-Region at the upstream = %q, want [eu]", v)
+	}
+	if v := got.Get("Mcp-Param-Greeting"); v != "=?base64?SGVsbG8sIOS4lueVjA==?=" {
+		t.Errorf("Mcp-Param-Greeting at the upstream = %q, want the value unchanged", v)
+	}
+	for _, name := range []string{"X-Internal-Secret", "Mcp-Parameter", "Mcp-Param-", "X-Mcp-Param-Region"} {
+		if v := got.Values(name); len(v) != 0 {
+			t.Errorf("client header %s reached the upstream: %q", name, v)
+		}
+	}
+	if auth := got.Get("Authorization"); auth != "Bearer "+upstreamToken {
+		t.Errorf("upstream Authorization = %q, want the proxy's own credential", auth)
+	}
+}
+
+func TestProtocolVersionHeaderMustMatchTheBody(t *testing.T) {
+	h := newHarness(t, harnessOptions{policy: allowAll})
+	token := h.token("a", "u")
+	list := func(meta string) string {
+		return `{"jsonrpc":"2.0","id":9,"method":"tools/list","params":{"_meta":{` + meta + `}}}`
+	}
+	version := func(v string) string { return `"` + mcp.MetaProtocolVersion + `":` + v }
+
+	tests := []struct {
+		name     string
+		revision string
+		body     string
+		rejected bool
+	}{
+		{name: "equal", revision: stateless, body: list(version(`"` + stateless + `"`))},
+		{name: "different", revision: stateless, body: list(version(`"2027-03-01"`)), rejected: true},
+		{name: "body names an older revision", revision: stateless, body: list(version(`"2025-11-25"`)), rejected: true},
+		{name: "body value is not a string", revision: stateless, body: list(version(`20260728`)), rejected: true},
+		{name: "body key absent", revision: stateless, body: list(`"progressToken":1`)},
+		{name: "no params at all", revision: stateless, body: listBody},
+		{name: "old revision 2025-11-25", revision: "2025-11-25", body: list(version(`"` + stateless + `"`))},
+		{name: "old revision 2025-06-18", revision: legacy, body: list(version(`"` + stateless + `"`))},
+		{name: "no version header", revision: "", body: list(version(`"` + stateless + `"`))},
+	}
+	// Revisions before 2026-07-28 have sessions and no such _meta key; the
+	// fake upstream wants a session id from them.
+	init := h.send(request{token: token, revision: legacy, body: initializeBody})
+	sessionID := init.Header.Get(mcp.HeaderSessionID)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var headers map[string]string
+			if !mcp.MirrorsHeaders(tt.revision) {
+				headers = map[string]string{mcp.HeaderSessionID: sessionID}
+			}
+			before := len(h.upstream.Requests())
+			resp := h.send(request{token: token, revision: tt.revision, body: tt.body, headers: headers})
+			got := h.decode(resp)
+			rec := h.lastRecord()
+			if !tt.rejected {
+				if resp.StatusCode != http.StatusOK || got.Error != nil {
+					t.Fatalf("status = %d, response = %+v; want the call forwarded", resp.StatusCode, got)
+				}
+				if len(h.upstream.Requests()) != before+1 || rec.Outcome != audit.OutcomeOK {
+					t.Errorf("upstream requests = %d (was %d), outcome = %s", len(h.upstream.Requests()), before, rec.Outcome)
+				}
+				return
+			}
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400", resp.StatusCode)
+			}
+			if got.Error == nil || got.Error.Code != mcp.CodeHeaderMismatch || string(got.ID) != "9" {
+				t.Fatalf("response = %+v, want error %d for id 9", got, mcp.CodeHeaderMismatch)
+			}
+			if len(h.upstream.Requests()) != before {
+				t.Error("a request whose header and body disagree reached the upstream")
+			}
+			if rec.Outcome != audit.OutcomeInvalid || rec.RPCErrorCode == nil || *rec.RPCErrorCode != mcp.CodeHeaderMismatch || rec.Method != "tools/list" {
+				t.Errorf("record = %+v, want outcome invalid with code %d", rec, mcp.CodeHeaderMismatch)
+			}
+		})
+	}
+}
+
+// An InputRequiredResult is a JSON-RPC result, but the call has not
+// completed: the server is asking the client for input.
+func TestInputRequiredIsNotRecordedAsOK(t *testing.T) {
+	const result = `{"jsonrpc":"2.0","id":1,"result":{"resultType":"input_required","inputRequests":{"confirm":{"method":"elicitation/create","params":{"message":"Delete record 42?"}}}}}`
+	tests := []struct {
+		name     string
+		streamed bool
+		upstream http.HandlerFunc
+	}{
+		{name: "JSON", upstream: func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, result)
+		}},
+		{name: "SSE", streamed: true, upstream: func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":1}}\n\n")
+			io.WriteString(w, "event: message\ndata: "+result+"\n\n")
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t, harnessOptions{policy: allowAll, upstreamHandler: tt.upstream})
+			resp := h.send(request{token: h.token("a", "u"), revision: stateless, body: callBody(1, "delete_record", `{"id":"42"}`)})
+			body, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"resultType":"input_required"`) {
+				t.Fatalf("status = %d, body = %q; want the result relayed unchanged", resp.StatusCode, body)
+			}
+			rec := h.lastRecord()
+			if rec.Outcome != audit.OutcomeInputRequired || rec.Decision != audit.DecisionAllow || rec.RPCErrorCode != nil || rec.Streamed != tt.streamed {
+				t.Errorf("record = %+v, want outcome input_required", rec)
+			}
+			metricsText := scrapeMetrics(t, h)
+			want := `mcpwho_calls_total{agent="a",method="tools/call",outcome="input_required",tool="delete_record",upstream="demo"} 1`
+			if !strings.Contains(metricsText, want) {
+				t.Errorf("metrics lack %s", want)
+			}
+			if strings.Contains(metricsText, `outcome="ok"`) {
+				t.Error("an input_required result was counted with outcome ok")
+			}
+		})
+	}
+}
+
+func TestOriginValidation(t *testing.T) {
+	const allowed = "https://app.example.com"
+	tests := []struct {
+		name    string
+		origins []string
+		origin  []string
+		ok      bool
+	}{
+		{name: "absent", origins: []string{allowed}, ok: true},
+		{name: "absent, empty list", ok: true},
+		{name: "allowed", origins: []string{allowed}, origin: []string{allowed}, ok: true},
+		{name: "allowed, differing in case", origins: []string{allowed}, origin: []string{"HTTPS://App.Example.com"}, ok: true},
+		{name: "allowed, default port spelled out", origins: []string{allowed}, origin: []string{allowed + ":443"}, ok: true},
+		{name: "allowed, second in the list", origins: []string{"http://localhost:5173", allowed}, origin: []string{allowed}, ok: true},
+		{name: "not allowed", origins: []string{allowed}, origin: []string{"https://evil.example.net"}},
+		{name: "not allowed: other scheme", origins: []string{allowed}, origin: []string{"http://app.example.com"}},
+		{name: "not allowed: other port", origins: []string{allowed}, origin: []string{allowed + ":8443"}},
+		{name: "not allowed: allowed origin as a prefix", origins: []string{allowed}, origin: []string{allowed + ".evil.example.net"}},
+		{name: "not allowed: null", origins: []string{allowed}, origin: []string{"null"}},
+		{name: "not allowed: two Origin headers", origins: []string{allowed}, origin: []string{allowed, "https://evil.example.net"}},
+		{name: "empty list", origin: []string{allowed}},
+		{name: "empty list, the proxy's own origin", origin: []string{"self"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t, harnessOptions{policy: allowAll, allowedOrigins: tt.origins})
+			httpReq, err := http.NewRequest(http.MethodPost, h.endpoint, strings.NewReader(listBody))
+			if err != nil {
+				t.Fatal(err)
+			}
+			httpReq.Header.Set("Content-Type", "application/json")
+			httpReq.Header.Set("Authorization", "Bearer "+h.token("a", "u"))
+			httpReq.Header.Set(mcp.HeaderProtocolVersion, stateless)
+			httpReq.Header.Set(mcp.HeaderMethod, "tools/list")
+			for _, origin := range tt.origin {
+				if origin == "self" {
+					origin = h.baseURL
+				}
+				httpReq.Header.Add("Origin", origin)
+			}
+			resp, err := h.server.Client().Do(httpReq)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			got := h.decode(resp)
+			metricsText := scrapeMetrics(t, h)
+			const counted = `mcpwho_auth_failures_total{reason="origin_not_allowed"} 1`
+
+			if tt.ok {
+				if resp.StatusCode != http.StatusOK || got.Error != nil {
+					t.Fatalf("status = %d, response = %+v; want the call forwarded", resp.StatusCode, got)
+				}
+				if len(h.upstream.Requests()) != 1 || len(h.records()) != 1 {
+					t.Errorf("upstream requests = %d, audit records = %d; want 1 and 1", len(h.upstream.Requests()), len(h.records()))
+				}
+				if h.upstream.Requests()[0].Header.Get("Origin") != "" {
+					t.Error("the Origin header was forwarded to the upstream")
+				}
+				if strings.Contains(metricsText, "origin_not_allowed") {
+					t.Error("an accepted request was counted as origin_not_allowed")
+				}
+				return
+			}
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403", resp.StatusCode)
+			}
+			if got.Error == nil {
+				t.Error("rejection carries no JSON-RPC error body")
+			}
+			if resp.Header.Get("WWW-Authenticate") != "" {
+				t.Error("an origin rejection carries an OAuth challenge")
+			}
+			if len(h.upstream.Requests()) != 0 {
+				t.Error("a request with a refused origin reached the upstream")
+			}
+			if len(h.records()) != 0 {
+				t.Error("a request refused before authentication was written to the audit log")
+			}
+			if !strings.Contains(metricsText, counted) {
+				t.Errorf("metrics lack %s", counted)
+			}
+		})
+	}
+
+	// The check comes before authentication: a refused origin learns nothing
+	// about whether its token would have been accepted.
+	t.Run("refused before the token is looked at", func(t *testing.T) {
+		h := newHarness(t, harnessOptions{policy: allowAll})
+		resp := h.send(request{revision: stateless, body: listBody, headers: map[string]string{"Origin": "https://evil.example.net"}})
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403", resp.StatusCode)
+		}
+		if strings.Contains(scrapeMetrics(t, h), "missing_token") {
+			t.Error("authentication ran for a request with a refused origin")
+		}
+	})
+
+	t.Run("an entry that is not an origin is a construction error", func(t *testing.T) {
+		if _, err := New(Options{AllowedOrigins: []string{"https://app.example.com/path"}}); err == nil {
+			t.Error("New accepted an origin with a path")
+		}
+	})
+}

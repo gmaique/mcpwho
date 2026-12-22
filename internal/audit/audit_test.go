@@ -424,6 +424,29 @@ support-bot  alice  tool_denied       2
 			t.Errorf("report\n got:\n%s\nwant:\n%s", got, want)
 		}
 	})
+	// input_required round trips get their own column, and are neither
+	// errors, nor part of the error rate, nor of the percentiles.
+	t.Run("input required", func(t *testing.T) {
+		saved := records
+		defer func() { records = saved }()
+		records = nil
+		add("ide-agent", "bob", "tools/call", "deploy", DecisionAllow, "", OutcomeInputRequired, 900, t0)
+		add("ide-agent", "bob", "tools/call", "deploy", DecisionAllow, "", OutcomeOK, 40, t0+1)
+		add("ide-agent", "bob", "tools/call", "ask", DecisionAllow, "", OutcomeInputRequired, 3, t0+2)
+		add("ide-agent", "bob", "tools/call", "search", DecisionAllow, "", OutcomeToolError, 7, t0+3)
+		got := render(Filter{})
+		want := strings.TrimLeft(`
+records: 4   from 2027-01-15T08:00:00Z to 2027-01-15T08:00:03Z
+
+AGENT      USER  UPSTREAM  METHOD      NAME    CALLS  ERRORS  DENIED  INPUT_REQ  ERR%   P50_MS  P95_MS
+ide-agent  bob   demo      tools/call  ask     1      0       0       1          -      -       -
+ide-agent  bob   demo      tools/call  deploy  2      0       0       1          0.0    40.0    40.0
+ide-agent  bob   demo      tools/call  search  1      1       0       0          100.0  7.0     7.0
+`, "\n")
+		if got != want {
+			t.Errorf("report\n got:\n%s\nwant:\n%s", got, want)
+		}
+	})
 	t.Run("by agent", func(t *testing.T) {
 		got := render(Filter{Agent: "ide-*"})
 		if !strings.Contains(got, "records: 2 ") || strings.Contains(got, "support-bot") {

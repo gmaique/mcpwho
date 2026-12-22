@@ -33,11 +33,21 @@ Parsing brings a differential risk: the proxy authorizes what *its* parser read 
 
 Cost: a strictly-conforming but unusual client that repeats keys gets a 400.
 
+What is compared: `Mcp-Method`, `Mcp-Name`, and `MCP-Protocol-Version` against `params._meta["io.modelcontextprotocol/protocolVersion"]`. The version is compared only when the body carries the key. The specification calls a 2026-07-28 request without it malformed and tells the server to answer `-32602`; it does not tell an intermediary to. Rejecting it at the proxy would duplicate a check the upstream performs anyway, on a request whose header and body do not actually disagree. A present key that differs from the header is the case the mirroring rule exists for, and that one is refused with `-32020`.
+
+`Mcp-Param-*` headers are forwarded and not compared. They mirror tool parameters the server chose in its `inputSchema`, and the proxy would have to fetch and cache `tools/list` to know which ones exist. An intermediary that does not recognize such a header must forward it; the upstream, which processes the body, must validate it. Cost: these are the one group of client headers that reaches the upstream by prefix instead of by exact name.
+
+## Origin
+
+The Streamable HTTP transport requires servers to validate `Origin` against DNS rebinding. `allowed_origins` is an exact list, empty by default, and an `Origin` that is not on it gets 403 before the token is looked at. A request with no `Origin` passes, because MCP clients that are not browsers do not send one and a browser cannot omit it on a cross-origin POST. An empty list refusing every `Origin` is the safe default for a proxy whose clients are agents; the cost is one more key to set for anyone building a browser client, who would also need CORS, which mcpwho does not do. The refusal is counted in `mcpwho_auth_failures_total` and not audited, for the same reason failed authentication is not.
+
 ## Streaming
 
 SSE responses are copied chunk by chunk with a flush after each write, and a parser reads the same bytes on the side to find the JSON-RPC response and learn the outcome. The parser never holds data the client is waiting for.
 
 The exception is `tools/list` under a restrictive policy. Hiding tools means rewriting the response, so that one stream is forwarded an event at a time. JSON responses are read whole (up to `max_inspect_bytes`) before being sent, because the outcome and the filter both need the complete document.
+
+The outcome comes from the JSON-RPC response: an error, a result with `isError`, or, in 2026-07-28, a result whose `resultType` is `input_required`. The last one is a result in JSON-RPC terms but the tool has not finished; the server is asking the client for sampling, elicitation or roots, and the client will send the request again. Recording it as `ok` would count an unanswered question as a successful call, so it has its own outcome, and the report keeps it out of both the error count and the error-rate denominator. The retries of one logical call are separate POSTs and separate records, and nothing links them.
 
 The filter does not look at the response id: one POST carries one request, so the response on its stream is taken to be the response to it. Matching ids would let a server that re-encodes the id (1.0 as 1) slip its list past the filter.
 
@@ -89,4 +99,4 @@ Standard library plus three: `golang-jwt/jwt` for token parsing and signing, `pr
 
 ## Not done
 
-Listed here so nobody has to discover them: TLS termination, CORS, token introspection and revocation, DPoP and mTLS-bound tokens, RFC 8693 token exchange, external anchoring or signing of the audit head, log rotation, shared state across replicas, policy for resources and prompts, auditing of server-initiated requests inside streams, proxying of the standalone GET stream of older revisions, and interoperability testing against the official MCP SDKs.
+Listed here so nobody has to discover them: TLS termination, CORS, token introspection and revocation, DPoP and mTLS-bound tokens, RFC 8693 token exchange, external anchoring or signing of the audit head, log rotation, shared state across replicas, policy for resources and prompts, validation of `Mcp-Param-*` headers against the body, linking the round trips of one multi round-trip call, auditing of server-initiated requests inside streams (older revisions), proxying of the standalone GET stream of older revisions, and automated interoperability testing. The official Python SDK was tried once by hand (see the README); nothing in CI talks to an SDK, a real identity provider, or a desktop client.

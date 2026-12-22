@@ -45,7 +45,11 @@ type groupKey struct {
 
 type group struct {
 	calls, errors, denied int
-	durations             []float64
+	// inputRequired counts results of type input_required: round trips in
+	// which the server asked the client for more input. They are neither
+	// completed calls nor errors.
+	inputRequired int
+	durations     []float64
 }
 
 type denialKey struct {
@@ -54,12 +58,15 @@ type denialKey struct {
 
 // Report aggregates filtered records.
 type Report struct {
-	filter  Filter
-	total   int
-	first   string
-	last    string
-	groups  map[groupKey]*group
-	denials map[denialKey]int
+	filter Filter
+	total  int
+	// inputRequired is the number of input_required records across groups;
+	// the INPUT_REQ column is printed only when there is one.
+	inputRequired int
+	first         string
+	last          string
+	groups        map[groupKey]*group
+	denials       map[denialKey]int
 }
 
 // NewReport returns an empty report for the given filter.
@@ -92,6 +99,10 @@ func (r *Report) Add(rec Record) {
 	case rec.Decision == DecisionDeny:
 		g.denied++
 		r.denials[denialKey{rec.Agent, rec.User, rec.DenyReason}]++
+		return
+	case rec.Outcome == OutcomeInputRequired:
+		g.inputRequired++
+		r.inputRequired++
 		return
 	case isFailure(rec.Outcome):
 		g.errors++
@@ -151,21 +162,32 @@ func (r *Report) Write(w io.Writer) error {
 		}
 	})
 
+	// ERR% is over the calls that ran to an answer: denied calls never reached
+	// the upstream and input_required round trips have not finished. Neither
+	// is in the percentiles.
+	withInput := r.inputRequired > 0
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "AGENT\tUSER\tUPSTREAM\tMETHOD\tNAME\tCALLS\tERRORS\tDENIED\tERR%\tP50_MS\tP95_MS")
+	header := "AGENT\tUSER\tUPSTREAM\tMETHOD\tNAME\tCALLS\tERRORS\tDENIED"
+	if withInput {
+		header += "\tINPUT_REQ"
+	}
+	fmt.Fprintln(tw, header+"\tERR%\tP50_MS\tP95_MS")
 	for _, k := range keys {
 		g := r.groups[k]
 		sort.Float64s(g.durations)
 		errRate := "-"
-		if forwarded := g.calls - g.denied; forwarded > 0 {
-			errRate = fmt.Sprintf("%.1f", 100*float64(g.errors)/float64(forwarded))
+		if finished := g.calls - g.denied - g.inputRequired; finished > 0 {
+			errRate = fmt.Sprintf("%.1f", 100*float64(g.errors)/float64(finished))
 		}
 		name := k.Name
 		if name == "" {
 			name = "-"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%s\t%s\t%s\n",
-			k.Agent, k.User, k.Upstream, k.Method, name, g.calls, g.errors, g.denied, errRate,
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d", k.Agent, k.User, k.Upstream, k.Method, name, g.calls, g.errors, g.denied)
+		if withInput {
+			fmt.Fprintf(tw, "\t%d", g.inputRequired)
+		}
+		fmt.Fprintf(tw, "\t%s\t%s\t%s\n", errRate,
 			formatMS(percentile(g.durations, 50)), formatMS(percentile(g.durations, 95)))
 	}
 	if err := tw.Flush(); err != nil {

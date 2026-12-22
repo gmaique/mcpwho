@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/gmaique/mcpwho/internal/mcp"
 )
 
 // Config is the whole configuration file.
@@ -25,6 +27,10 @@ type Config struct {
 	// PublicURL is the origin clients use to reach the proxy. Resource
 	// identifiers (and therefore expected token audiences) derive from it.
 	PublicURL string `yaml:"public_url"`
+	// AllowedOrigins are the web origins (scheme://host[:port]) accepted in
+	// the Origin header of requests to MCP endpoints. Empty means every
+	// request that carries an Origin header is refused.
+	AllowedOrigins []string `yaml:"allowed_origins"`
 
 	Auth           Auth           `yaml:"auth"`
 	IdentityHeader IdentityHeader `yaml:"identity_header"`
@@ -312,6 +318,15 @@ func (c *Config) validate() error {
 		add("public_url: %v", err)
 	} else if u, _ := url.Parse(c.PublicURL); u.Path != "" {
 		add("public_url: must be an origin without a path, got %q", c.PublicURL)
+	}
+
+	for i, raw := range c.AllowedOrigins {
+		origin, err := mcp.NormalizeOrigin(raw)
+		if err != nil {
+			add("allowed_origins[%d]: %v", i, err)
+			continue
+		}
+		c.AllowedOrigins[i] = origin
 	}
 
 	if c.Auth.Issuer == "" {

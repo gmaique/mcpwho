@@ -93,6 +93,7 @@ func New(cfg *config.Config, log *slog.Logger) (*App, error) {
 		Metrics:              m,
 		Sessions:             session.NewStore(cfg.Sessions.TTL, cfg.Sessions.Max, time.Now),
 		BindUnknownSessions:  cfg.Sessions.Unknown == "bind",
+		AllowedOrigins:       cfg.AllowedOrigins,
 		RequiredScopes:       cfg.Auth.RequiredScopes,
 		AuthorizationServers: cfg.Auth.AuthorizationServers,
 		ScopesSupported:      cfg.Auth.ScopesSupported,
