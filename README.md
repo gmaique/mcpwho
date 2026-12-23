@@ -24,7 +24,7 @@ What a team gets:
 It is one Go binary and one YAML file. There is no database and no web interface to run, and it has no integrations of its own: it stands in front of the MCP servers you already have.
 
 ```sh
-brew tap gmaique/mcpwho https://github.com/gmaique/mcpwho && brew install mcpwho
+brew tap gmaique/mcpwho https://github.com/gmaique/mcpwho && brew trust gmaique/mcpwho && brew install mcpwho
 # or
 docker run --rm -p 8080:8080 -v "$PWD/mcpwho.yaml:/etc/mcpwho/mcpwho.yaml:ro" ghcr.io/gmaique/mcpwho
 ```
@@ -61,12 +61,12 @@ There are larger MCP gateways: agentgateway (a Linux Foundation project), IBM Co
 
 | | |
 |---|---|
-| Homebrew (macOS, Linux) | `brew tap gmaique/mcpwho https://github.com/gmaique/mcpwho && brew install mcpwho` |
+| Homebrew (macOS, Linux) | `brew tap gmaique/mcpwho https://github.com/gmaique/mcpwho && brew trust gmaique/mcpwho && brew install mcpwho` |
 | Container | `docker pull ghcr.io/gmaique/mcpwho` (linux/amd64 and linux/arm64) |
 | Binary | Linux, macOS and Windows, on the [releases page](https://github.com/gmaique/mcpwho/releases), with checksums |
 | From source | `go install github.com/gmaique/mcpwho/cmd/mcpwho@latest`, with Go 1.25 or newer |
 
-The Homebrew package also installs the example configurations, under `$(brew --prefix)/share/mcpwho`.
+The Homebrew package also installs the example configurations, under `$(brew --prefix)/share/mcpwho`. `brew trust` is what Homebrew 7 asks for before it loads a formula from a tap that is not its own; on an older Homebrew, leave that step out.
 
 ## Quick start
 
@@ -112,7 +112,7 @@ bin/mcpwho audit report demo-audit.jsonl
 
 `token mint` signs with the HS256 secret in the example configuration. It exists so the proxy can be tried without an identity provider. With a real one, set `auth.jwks_url` and drop `static_keys`; `token mint` then refuses to run.
 
-To put it in front of a real server, copy [`mcpwho.example.yaml`](mcpwho.example.yaml), which documents every key, and run `mcpwho serve --config mcpwho.yaml`. A `Dockerfile` is included:
+To put it in front of a real server, copy [`mcpwho.example.yaml`](mcpwho.example.yaml), which documents every key, and run `mcpwho serve --config mcpwho.yaml`. Or run the published image:
 
 ```sh
 docker run --rm -p 8080:8080 -v "$PWD/mcpwho.yaml:/etc/mcpwho/mcpwho.yaml:ro" ghcr.io/gmaique/mcpwho

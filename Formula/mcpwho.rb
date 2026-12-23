@@ -1,6 +1,7 @@
 # Homebrew formula for the released binaries. Install with:
 #
 #   brew tap gmaique/mcpwho https://github.com/gmaique/mcpwho
+#   brew trust gmaique/mcpwho   # Homebrew 7 and later
 #   brew install mcpwho
 #
 # On a new release, change `version` and the four checksums, which are in the
