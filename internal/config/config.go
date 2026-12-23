@@ -307,6 +307,13 @@ func (c *Config) expand(lookupEnv func(string) (string, bool)) error {
 	if c.Login != nil {
 		c.Login.ClientID = expand(c.Login.ClientID)
 		c.Login.ClientSecret = expand(c.Login.ClientSecret)
+		// So a file kept in a repository need not name the people let in.
+		for i := range c.Login.AllowedEmails {
+			c.Login.AllowedEmails[i] = expand(c.Login.AllowedEmails[i])
+		}
+		for i := range c.Login.AllowedDomains {
+			c.Login.AllowedDomains[i] = expand(c.Login.AllowedDomains[i])
+		}
 	}
 	for i := range c.Upstreams {
 		c.Upstreams[i].BearerToken = expand(c.Upstreams[i].BearerToken)

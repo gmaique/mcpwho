@@ -171,7 +171,7 @@ What happens, and what is checked:
 | `login.provider` | `google` | The only one. |
 | `login.client_id`, `login.client_secret` | required | The Google OAuth client. `${NAME}` is read from the environment. |
 | `login.allowed_domains` | none | Google Workspace domains admitted, matched against the ID token's `hd` claim. |
-| `login.allowed_emails` | none | Single addresses admitted. One of the two lists is required. |
+| `login.allowed_emails` | none | Single addresses admitted. One of the two lists is required. Both lists expand `${VAR}`. |
 | `login.signing_key_file` | unset | PEM EC P-256 private key that signs access tokens. If unset, a key is generated at startup and every token dies with the process. |
 | `login.state_file` | unset | JSON file with registered clients and refresh-token hashes. If unset they are kept in memory and everyone signs in again after a restart. |
 | `login.access_token_ttl` | `1h` | Lifetime of an access token. |
@@ -193,6 +193,25 @@ go run ./cmd/mcpwho serve --config examples/login.yaml
 Then add `http://127.0.0.1:18080/mcp` to an MCP client as an HTTP server. That is the aggregate address: it publishes the tools of the two upstreams in the file, `demo` and `sandbox` (the same fake server twice), as `demo__echo`, `sandbox__echo` and so on. `http://127.0.0.1:18080/mcp/demo` is one upstream alone. The client is sent to the consent page below, then to the fake sign-in. `alice@example.com` with domain `example.com` is in the `sre` group and may call every tool except `delete_*`; any other address of `example.com` may call `echo`, `add` and `whoami`; a domain other than `example.com` is refused. `mcpwho audit report mcpwho-login-demo-audit.jsonl` shows who called what and with which of the two upstream credentials.
 
 ![The consent page: the application's self-declared name, where the browser will be sent, the upstream being accessed, the scopes, and Approve and Deny buttons](docs/consent.png)
+
+### Try it with your Google account
+
+The same trial with Google itself instead of the stand-in. Nobody has done this yet; see [what has been tested](#what-has-been-tested).
+
+1. In the [Google Cloud console](https://console.cloud.google.com/apis/credentials), create an OAuth client of type **Web application** with `http://localhost:18080/oauth/callback` as an authorized redirect URI. Google accepts plain `http` for `localhost` only. If the consent screen is in testing mode, add your address as a test user.
+2. Start the fake MCP server and mcpwho:
+
+   ```sh
+   export GOOGLE_CLIENT_ID=...
+   export GOOGLE_CLIENT_SECRET=...
+   export MCPWHO_ALLOWED_EMAIL=you@example.com
+   go run ./examples/fakemcp --listen 127.0.0.1:19101 --bearer demo-upstream-token &
+   go run ./cmd/mcpwho serve --config examples/google-local.yaml
+   ```
+
+3. Add it to a client, for example `claude mcp add --transport http mcpwho http://localhost:18080/mcp`, and start the sign-in from the client. Use `localhost` here, not `127.0.0.1`: the address has to match `public_url`.
+
+Any account other than the one in `MCPWHO_ALLOWED_EMAIL` ends on the refusal page. `mcpwho audit report mcpwho-google-local-audit.jsonl` then shows the calls under your address.
 
 ## Demo output
 

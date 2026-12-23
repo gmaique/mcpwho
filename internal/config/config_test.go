@@ -221,8 +221,9 @@ func TestShippedConfigurations(t *testing.T) {
 		"TICKETS_API_KEY":     "x",
 		"GOOGLE_CLIENT_ID":    "id", "GOOGLE_CLIENT_SECRET": "secret", "GRAFANA_MCP_TOKEN": "x",
 		"METRICS_KEY_A": "a", "METRICS_KEY_B": "b", "METRICS_KEY_C": "c",
+		"MCPWHO_ALLOWED_EMAIL": "someone@example.com",
 	})
-	for _, path := range []string{"../../examples/mcpwho.yaml", "../../mcpwho.example.yaml", "../../examples/team.yaml", "../../examples/login.yaml"} {
+	for _, path := range []string{"../../examples/mcpwho.yaml", "../../mcpwho.example.yaml", "../../examples/team.yaml", "../../examples/login.yaml", "../../examples/google-local.yaml"} {
 		t.Run(path, func(t *testing.T) {
 			data, err := os.ReadFile(path)
 			if err != nil {
@@ -465,5 +466,24 @@ func TestAggregate(t *testing.T) {
 		if _, err := Parse([]byte(doc), env(nil)); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+func TestLoginAllowListsExpandEnvironment(t *testing.T) {
+	doc := strings.Replace(withLogin, "allowed_emails: [", "allowed_emails: [\"${WHO}\", ", 1)
+	if doc == withLogin {
+		t.Fatal("the replacement did not apply")
+	}
+	values := map[string]string{"GID": "id", "GSECRET": "secret", "WHO": "Erin@Example.org"}
+	cfg, err := Parse([]byte(doc), env(values))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Login.AllowedEmails[0] != "erin@example.org" {
+		t.Errorf("allowed_emails[0] = %q", cfg.Login.AllowedEmails[0])
+	}
+	delete(values, "WHO")
+	if _, err := Parse([]byte(doc), env(values)); err == nil {
+		t.Error("an unset variable in the allow list was accepted")
 	}
 }

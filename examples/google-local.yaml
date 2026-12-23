@@ -1,0 +1,52 @@
+# Sign-in with a real Google account on one machine, in front of the fake MCP
+# server of this repository. See "Try it with your Google account" in the
+# README. Needs an OAuth client of type "Web application" in a Google Cloud
+# project, with http://localhost:18080/oauth/callback as an authorized
+# redirect URI; Google accepts plain http for localhost only.
+#
+#   export GOOGLE_CLIENT_ID=...  GOOGLE_CLIENT_SECRET=...
+#   export MCPWHO_ALLOWED_EMAIL=you@example.com
+
+listen: "127.0.0.1:18080"
+public_url: http://localhost:18080
+
+login:
+  provider: google
+  client_id: ${GOOGLE_CLIENT_ID}
+  client_secret: ${GOOGLE_CLIENT_SECRET}
+  allowed_emails: ["${MCPWHO_ALLOWED_EMAIL}"]
+
+auth:
+  required_scopes: [mcp:call]
+  scopes_supported: [mcp:call]
+
+upstreams:
+  - name: demo
+    prefix: /mcp/demo
+    url: http://127.0.0.1:19101/mcp
+    headers:
+      Authorization: Bearer demo-upstream-token
+    credentials:
+      - name: account-a
+        headers: {X-Account: a}
+      - name: account-b
+        headers: {X-Account: b}
+  - name: sandbox
+    prefix: /mcp/sandbox
+    url: http://127.0.0.1:19101/mcp
+    headers:
+      Authorization: Bearer demo-upstream-token
+
+aggregate:
+  prefix: /mcp
+
+audit:
+  path: mcpwho-google-local-audit.jsonl
+
+policy:
+  default: deny
+  rules:
+    - users: ["*"]
+      allow: ["*"]
+    - agents: ["*"]
+      deny: ["delete_*"]
