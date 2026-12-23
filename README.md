@@ -54,6 +54,10 @@ MCP gateways are a crowded field: agentgateway (a Linux Foundation project), IBM
 - Exposes Prometheus metrics. The user is never a metric label.
 - For clients on older revisions (2025-06-18, 2025-11-25), binds each `Mcp-Session-Id` to the identity that created it, so a session id cannot be used by anyone else.
 
+## Install
+
+Binaries for Linux, macOS and Windows are on the [releases page](https://github.com/gmaique/mcpwho/releases). With Go 1.25 or newer, `go install github.com/gmaique/mcpwho/cmd/mcpwho@latest` builds the same thing. There is a `Dockerfile` too.
+
 ## Quick start
 
 Requires Go 1.25 or newer and `curl`.
