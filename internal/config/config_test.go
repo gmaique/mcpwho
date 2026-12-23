@@ -449,6 +449,14 @@ func TestAggregate(t *testing.T) {
 		"separator in a name":    strings.Replace(aggregated, "name: metrics", "name: team__metrics", 1),
 		"separator with a space": aggregated + "  separator: \"a b\"\n",
 		"negative timeout":       aggregated + "  timeout: -1s\n",
+		"name with a dot":        strings.Replace(aggregated, "name: metrics", "name: metrics.v2", 1),
+		"names that collide":     strings.Replace(aggregated, "name: metrics", "name: grafana_", 1),
+		"rule on the aggregate":  aggregated + "policy:\n  rules:\n    - agents: [\"*\"]\n      upstreams: [all]\n      deny: [\"delete_*\"]\n",
+		"rule on no upstream":    aggregated + "policy:\n  rules:\n    - agents: [\"*\"]\n      upstreams: [grafanna]\n      deny: [\"delete_*\"]\n",
+	}
+	ruled := aggregated + "policy:\n  rules:\n    - agents: [\"*\"]\n      upstreams: [\"graf*\"]\n      deny: [\"delete_*\"]\n"
+	if _, err := Parse([]byte(ruled), env(nil)); err != nil {
+		t.Errorf("a rule on an upstream behind the aggregate was refused: %v", err)
 	}
 	for name, doc := range bad {
 		if doc == aggregated {

@@ -489,6 +489,46 @@ func TestAggregateSessionKeepsTheCredentialItOpenedWith(t *testing.T) {
 	}
 }
 
+func TestAggregateSessionMovesToAnotherAccountWhenRateLimited(t *testing.T) {
+	accounts := newAccounts()
+	accounts.next = testserver.New(testserver.Options{RequireBearer: upstreamToken})
+	a := newAggregateHarness(t, aggregateOptions{
+		policy:   allowAll,
+		handlers: map[string]http.Handler{"alpha": accounts},
+		credentials: []Credential{
+			{Name: "a", Headers: http.Header{"Authorization": {"Bearer key-a"}}},
+			{Name: "b", Headers: http.Header{"Authorization": {"Bearer key-b"}}},
+		},
+	})
+	token := a.token("ide", "alice")
+	sessionID := a.initialize(token)
+	if _, out := a.inSession(token, sessionID, aggCall(1, "alpha__echo", `{"text":"one"}`)); out.Error != nil {
+		t.Fatal(out.Error)
+	}
+	first := a.lastRecord().Credential
+
+	accounts.mu.Lock()
+	accounts.limited[first] = "30"
+	accounts.mu.Unlock()
+	resp, out := a.inSession(token, sessionID, aggCall(2, "alpha__echo", `{"text":"two"}`))
+	if resp.StatusCode != http.StatusOK || out.Error != nil || resultText(t, out.Result) != "two" {
+		t.Fatalf("call while the session's account is rate limited: status %d %+v", resp.StatusCode, out.Error)
+	}
+	if second := a.lastRecord().Credential; second == first || second == "" {
+		t.Errorf("credential after the rate limit = %q, the limited one was %q", second, first)
+	}
+
+	// With every account limited there is nowhere to move to, and the
+	// client gets the upstream's own answer.
+	accounts.mu.Lock()
+	accounts.limited["a"], accounts.limited["b"] = "30", "30"
+	accounts.mu.Unlock()
+	resp = a.send(request{token: token, revision: "2025-06-18", body: aggCall(3, "alpha__echo", `{"text":"x"}`), headers: map[string]string{mcp.HeaderSessionID: sessionID}})
+	if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") != "30" {
+		t.Errorf("every account limited: status %d Retry-After %q", resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+}
+
 func TestAggregateListLeavesOutAMemberThatFails(t *testing.T) {
 	a := newAggregateHarness(t, aggregateOptions{policy: allowAll})
 	token := a.token("ide", "alice")
@@ -612,6 +652,11 @@ func TestNewAggregateRefusesAmbiguousNames(t *testing.T) {
 	}
 	if _, err := NewAggregate("all", "/mcp", "http://proxy.example", []*Route{odd}, "", nil); err == nil {
 		t.Error("an upstream whose name contains the separator was accepted")
+	}
+	short, _ := NewRoute("a", "/mcp/a", "http://proxy.example", target, nil, nil, 0, nil, http.DefaultClient)
+	long, _ := NewRoute("a_", "/mcp/a_", "http://proxy.example", target, nil, nil, 0, nil, http.DefaultClient)
+	if _, err := NewAggregate("all", "/mcp", "http://proxy.example", []*Route{short, long}, "", nil); err == nil {
+		t.Error("upstreams a and a_ were accepted, though both would publish a___x")
 	}
 	if _, err := NewAggregate("all", "/mcp", "http://proxy.example", nil, "", nil); err == nil {
 		t.Error("an aggregate with no upstream was accepted")

@@ -15,6 +15,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/gmaique/mcpwho/internal/glob"
 	"github.com/gmaique/mcpwho/internal/mcp"
 )
 
@@ -260,6 +261,8 @@ func Load(path string) (*Config, error) {
 	}
 	return cfg, nil
 }
+
+var aggregateMemberName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
 
 var credentialName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
@@ -575,10 +578,39 @@ func (c *Config) validate() error {
 				add("aggregate.upstreams[%d]: no upstream is named %q", i, name)
 			case members[name]:
 				add("aggregate.upstreams[%d]: %q is listed twice", i, name)
+			case !aggregateMemberName.MatchString(name):
+				// The name becomes the start of a tool name, and clients
+				// limit what a tool name may contain and how long it is.
+				add("aggregate.upstreams[%d]: the name %q must be 1 to 32 letters, digits, dashes or underscores to be published in tool names", i, name)
 			case a.Separator != "" && strings.Contains(name, a.Separator):
 				add("aggregate.upstreams[%d]: the name %q contains the separator %q", i, name, a.Separator)
 			}
 			members[name] = true
+		}
+		for i, name := range a.Upstreams {
+			for _, other := range a.Upstreams {
+				if name != other && strings.HasPrefix(other+a.Separator, name+a.Separator) {
+					add("aggregate.upstreams[%d]: tools of %q and %q could be published under the same name", i, name, other)
+				}
+			}
+		}
+	}
+	// A rule is matched against the upstream a call goes to. One that names
+	// nothing that exists, such as the aggregate, would never apply; for a
+	// deny rule that is a rule silently not enforced.
+	for i, rule := range c.Policy.Rules {
+		for _, pattern := range rule.Upstreams {
+			matched := false
+			for name := range names {
+				matched = matched || glob.Match(pattern, name)
+			}
+			switch {
+			case matched:
+			case c.Aggregate != nil && glob.Match(pattern, c.Aggregate.Name):
+				add("policy.rules[%d].upstreams: %q is the aggregate; rules name the upstreams behind it", i, pattern)
+			default:
+				add("policy.rules[%d].upstreams: %q matches no upstream", i, pattern)
+			}
 		}
 	}
 

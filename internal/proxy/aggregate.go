@@ -72,6 +72,11 @@ func NewAggregate(name, prefix, publicURL string, members []*Route, separator st
 		if strings.Contains(m.Name, separator) {
 			return nil, fmt.Errorf("proxy: upstream name %q contains the separator %q", m.Name, separator)
 		}
+		for _, other := range members {
+			if m != other && strings.HasPrefix(other.Name+separator, m.Name+separator) {
+				return nil, fmt.Errorf("proxy: tools of %q and %q could be published under the same name", m.Name, other.Name)
+			}
+		}
 	}
 	route, err := NewRoute(name, prefix, publicURL, nil, nil, nil, 0, extraAudiences, nil)
 	if err != nil {
@@ -316,9 +321,13 @@ func (p *Proxy) aggregateCall(c *call, r *http.Request, body []byte, sess *aggre
 		if resp == nil {
 			return
 		}
-		if sess != nil && resp.StatusCode == http.StatusNotFound && attempt == 0 {
-			// The member forgot the session, which says it did not act on the
-			// call: open another and send it once more.
+		forgotten := resp.StatusCode == http.StatusNotFound
+		// The session on the member is the proxy's own, so a rate limit on
+		// the account it was opened with need not reach the client while
+		// another account is free: the proxy opens a session with that one.
+		limited := resp.StatusCode == http.StatusTooManyRequests && member.pool.hasUntried(nil)
+		if sess != nil && attempt == 0 && (forgotten || limited) {
+			// Either answer says the member did not act on the call.
 			drain(resp)
 			sess.forget(member.Name, opened.id)
 			continue
