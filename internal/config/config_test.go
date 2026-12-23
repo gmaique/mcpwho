@@ -222,7 +222,7 @@ func TestShippedConfigurations(t *testing.T) {
 		"GOOGLE_CLIENT_ID":    "id", "GOOGLE_CLIENT_SECRET": "secret", "GRAFANA_MCP_TOKEN": "x",
 		"METRICS_KEY_A": "a", "METRICS_KEY_B": "b", "METRICS_KEY_C": "c",
 	})
-	for _, path := range []string{"../../examples/mcpwho.yaml", "../../mcpwho.example.yaml", "../../examples/team.yaml"} {
+	for _, path := range []string{"../../examples/mcpwho.yaml", "../../mcpwho.example.yaml", "../../examples/team.yaml", "../../examples/login.yaml"} {
 		t.Run(path, func(t *testing.T) {
 			data, err := os.ReadFile(path)
 			if err != nil {
@@ -359,6 +359,8 @@ func TestLogin(t *testing.T) {
 		"foreign keys":    {withLogin + "auth:\n  jwks_url: https://idp.example.com/jwks.json\n", "jwks_url and static_keys"},
 		"user claim":      {withLogin + "auth:\n  claims:\n    user: email\n", "auth.claims.user"},
 		"reserved prefix": {strings.Replace(withLogin, "/mcp/metrics", "/oauth/x", 1), "reserved"},
+		"scope lockout":   {withLogin + "auth:\n  required_scopes: [mcp:call]\n", "no token could carry it"},
+		"shared key file": {strings.Replace(withLogin, "login:\n", "login:\n  signing_key_file: /k.pem\n", 1) + "identity_header:\n  signing_key_file: /k.pem\n", "must not be the same file"},
 	}
 	for name, tc := range bad {
 		if tc.doc == withLogin {
@@ -367,6 +369,33 @@ func TestLogin(t *testing.T) {
 		if _, err := Parse([]byte(tc.doc), values); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err = %v, want one containing %q", name, err, tc.want)
 		}
+	}
+}
+
+// With login the user is a lower-cased address, so patterns written with
+// capitals are folded at load. Otherwise a deny rule naming "Bob@Example.com"
+// would never match and would fail open.
+func TestLoginLowerCasesUserPatterns(t *testing.T) {
+	policy := "policy:\n  groups:\n    sre: [Alice@Example.com]\n  rules:\n    - users: [Bob@Example.com]\n      deny: [\"*\"]\n    - groups: [sre]\n      allow: [\"*\"]\n"
+	cfg, err := Parse([]byte(withLogin+policy), env(map[string]string{"GID": "id", "GSECRET": "secret"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Policy.Groups["sre"][0]; got != "alice@example.com" {
+		t.Errorf("group member = %q", got)
+	}
+	if got := cfg.Policy.Rules[0].Users[0]; got != "bob@example.com" {
+		t.Errorf("rule user = %q", got)
+	}
+
+	// Without login, users are whatever the issuer puts in the token and
+	// case is left alone.
+	cfg, err = Parse([]byte(minimal+policy), env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Policy.Rules[0].Users[0]; got != "Bob@Example.com" {
+		t.Errorf("rule user without login = %q, want it untouched", got)
 	}
 }
 

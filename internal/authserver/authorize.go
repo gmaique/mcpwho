@@ -60,7 +60,7 @@ type messageView struct {
 
 const pageStyle = `body{font-family:system-ui,sans-serif;background:#f4f4f5;color:#18181b;margin:0;padding:2rem 1rem}
 main{max-width:34rem;margin:0 auto;background:#fff;border:1px solid #d4d4d8;border-radius:8px;padding:1.5rem 2rem}
-h1{font-size:1.25rem}dt{font-size:.8rem;color:#52525b;margin-top:1rem}dd{margin:.2rem 0 0;word-break:break-all}
+h1{font-size:1.25rem}dt{font-size:.8rem;color:#52525b;margin-top:1rem}dd{margin:.2rem 0 0;overflow-wrap:anywhere}
 .host{font-size:1.15rem;font-weight:700}.note{font-size:.85rem;color:#52525b}
 .warn{background:#fef3c7;border:1px solid #f59e0b;border-radius:6px;padding:.6rem .8rem;font-size:.9rem;margin-top:.5rem}
 code{font-family:ui-monospace,monospace;font-size:.85rem}

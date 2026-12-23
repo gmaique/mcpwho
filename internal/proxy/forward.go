@@ -98,9 +98,9 @@ func (p *Proxy) send(c *call, r *http.Request, body []byte) *http.Response {
 	for {
 		index, ok := p.credentialFor(c, tried)
 		if !ok {
-			// Unreachable: the loop only continues after confirming that
-			// another credential is available.
-			p.upstreamFailed(c, "no upstream credential available")
+			// Only when another call set the last free credential aside
+			// between this call's refusal and its next attempt.
+			p.upstreamFailed(c, "every upstream credential is set aside")
 			return nil
 		}
 		tried[index] = true
@@ -141,12 +141,10 @@ func (p *Proxy) send(c *call, r *http.Request, body []byte) *http.Response {
 		p.log.Warn("upstream refused the proxy credential", "request_id", c.rec.RequestID, "upstream", c.route.Name,
 			"credential", cred.Name, "status", resp.StatusCode)
 
-		if !c.isPinned {
-			if _, another := pool.pick(tried); another {
-				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-				resp.Body.Close()
-				continue
-			}
+		if !c.isPinned && pool.hasUntried(tried) {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			resp.Body.Close()
+			continue
 		}
 		if rejected {
 			// A 401 or 403 from the upstream is about the proxy's credential,

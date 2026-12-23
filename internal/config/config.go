@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -572,6 +573,33 @@ func (c *Config) validateLogin(add func(string, ...any)) {
 	}
 	if c.Auth.Claims.User != "sub" {
 		add("auth.claims.user: with login the user is always the sub claim; remove it")
+	}
+	// A token can only carry scopes the authorization server grants, so a
+	// required scope it does not offer would lock everybody out.
+	for _, scope := range c.Auth.RequiredScopes {
+		if !slices.Contains(c.Auth.ScopesSupported, scope) {
+			add("auth.required_scopes: %q is not in auth.scopes_supported, so no token could carry it", scope)
+		}
+	}
+	// Access tokens and identity assertions are both signed under the
+	// proxy's name. Separate keys are one of the two things that keep an
+	// assertion from being accepted as an access token.
+	if l.SigningKeyFile != "" && l.SigningKeyFile == c.IdentityHeader.SigningKeyFile {
+		add("login.signing_key_file: must not be the same file as identity_header.signing_key_file")
+	}
+	// The user of a signed-in person is the e-mail address in lower case.
+	// Patterns are matched as written, so one with a capital letter would
+	// never match, and a deny rule written that way would silently not
+	// apply.
+	for name, members := range c.Policy.Groups {
+		for i, member := range members {
+			c.Policy.Groups[name][i] = strings.ToLower(member)
+		}
+	}
+	for i := range c.Policy.Rules {
+		for j, user := range c.Policy.Rules[i].Users {
+			c.Policy.Rules[i].Users[j] = strings.ToLower(user)
+		}
 	}
 	for name, raw := range map[string]string{
 		"authorization_url": l.Endpoints.AuthorizationURL, "token_url": l.Endpoints.TokenURL, "jwks_url": l.Endpoints.JWKSURL,

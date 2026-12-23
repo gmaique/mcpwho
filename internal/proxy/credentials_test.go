@@ -199,6 +199,23 @@ func TestRateLimitedCredentialIsSetAsideAndTheCallRetried(t *testing.T) {
 	}
 }
 
+func TestRetryDoesNotSkipACredential(t *testing.T) {
+	h, acc := poolHarness(t, harnessOptions{}, "a", "b", "c")
+	acc.limit("a", "")
+	// Call 1 is refused on a and lands on b; the next two must go to c and
+	// then b, not skip c.
+	for i := 1; i <= 3; i++ {
+		h.call(i)
+	}
+	var used []string
+	for _, rec := range h.records() {
+		used = append(used, rec.Credential)
+	}
+	if got := strings.Join(used, ""); got != "bcb" {
+		t.Errorf("credentials used = %q, want %q", got, "bcb")
+	}
+}
+
 func TestRetryAfterSetsTheCooldown(t *testing.T) {
 	h, acc := poolHarness(t, harnessOptions{cooldown: time.Minute}, "a", "b")
 	acc.limit("a", "600")

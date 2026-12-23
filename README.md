@@ -114,8 +114,8 @@ What happens, and what is checked:
 - The client registers itself (RFC 7591 dynamic registration, or a Client ID Metadata Document) and starts an authorization-code flow with PKCE (`S256` only) for one upstream's resource URL.
 - mcpwho shows a consent page before anything goes to Google. All clients reach Google under your one Google client, so without this page a link crafted by someone else could ride on a consent the person gave earlier; the page names the client, which is self-declared, and where the code will be sent.
 - After Google, mcpwho verifies the ID token (signature, issuer, audience, expiry, nonce) and requires `email_verified`. A person is admitted when the address is in `allowed_emails`, or when the token's `hd` claim is in `allowed_domains`. The domain is never read from the address itself.
-- It then issues its own access token: an ES256 JWT of type `at+jwt`, valid for `access_token_ttl`, whose audience is that one upstream, whose `sub` is the e-mail address and whose `client_id` is the client. In policy and in the audit log the **user** is the e-mail address and the **agent** is the client's id, which is a random string for registered clients; write rules by `users` and `groups`.
-- Refresh tokens are rotated on every use, and reusing an old one revokes the whole chain. The allow lists are checked again at each refresh, so removing someone takes effect within `access_token_ttl`. A sign-in lasts at most `refresh_token_ttl`.
+- It then issues its own access token: an ES256 JWT of type `at+jwt`, valid for `access_token_ttl`, whose audience is that one upstream, whose `sub` is the e-mail address and whose `client_id` is the client. In policy and in the audit log the **user** is the e-mail address in lower case (with `login`, `users` and group members in the configuration are lower-cased when loaded, so they match) and the **agent** is the client's id, which is a random string for registered clients; write rules by `users` and `groups`.
+- Refresh tokens are rotated on every use, and reusing an old one revokes the whole chain. The allow lists are checked again at each refresh, so removing someone takes effect within `access_token_ttl` of the restart that loads the new configuration; there is no reload. A sign-in lasts at most `refresh_token_ttl`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -130,6 +130,20 @@ What happens, and what is checked:
 | `login.endpoints` | Google's | `authorization_url`, `token_url`, `jwks_url`, `issuers`. For tests. |
 
 With `login`, leave `auth.issuer`, `auth.jwks_url`, `auth.static_keys` and `auth.authorization_servers` out: the proxy accepts only its own tokens. `auth.required_scopes` and `auth.scopes_supported` still apply. The paths under `/oauth/` and `/.well-known/oauth-authorization-server` are taken.
+
+### Try sign-in locally
+
+Without a Google Cloud project, the flow can be tried on one machine with two stand-ins from this repository: `examples/fakemcp` for the MCP server and `examples/fakeidp` for Google. The second one signs in whoever you type, with no password; it exists for this and nothing else.
+
+```sh
+go run ./examples/fakemcp --listen 127.0.0.1:19101 --bearer demo-upstream-token &
+go run ./examples/fakeidp --listen 127.0.0.1:19102 &
+go run ./cmd/mcpwho serve --config examples/login.yaml
+```
+
+Then add `http://127.0.0.1:18080/mcp/demo` to an MCP client as an HTTP server. The client is sent to the consent page below, then to the fake sign-in. `alice@example.com` with domain `example.com` is in the `sre` group and may call every tool except `delete_*`; any other address of `example.com` may call `echo`, `add` and `whoami`; a domain other than `example.com` is refused. `mcpwho audit report mcpwho-login-demo-audit.jsonl` shows who called what and with which of the two upstream credentials.
+
+![The consent page: the application's self-declared name, where the browser will be sent, the upstream being accessed, the scopes, and Approve and Deny buttons](docs/consent.png)
 
 ## Demo output
 
@@ -462,7 +476,7 @@ For clients on revisions that have sessions (before 2026-07-28), the credential 
 
 The audit record has `credential` (the name, never the secret) and `credential_retries` (how many credentials were refused before it). `mcpwho audit report` adds a table of calls per credential, and `mcpwho_upstream_credential_requests_total{upstream,credential,result}` counts `ok`, `rate_limited` and `rejected`.
 
-Two things to know before using it. Rotation only helps when the upstream limits per credential: many services limit per organization, and there several keys of one organization share one budget. And a pool is for accounts you are entitled to use this way; spreading load over accounts to get around a provider's limits can be against its terms, which is yours to check.
+Three things to know before using it. Only an HTTP 429 from the upstream is seen as a rate limit: an MCP server that reports its backend's limit as a tool error inside a 200 response gets no cooldown and no retry, just the plain round-robin. Rotation only helps when the upstream limits per credential: many services limit per organization, and there several keys of one organization share one budget. And a pool is for accounts you are entitled to use this way; spreading load over accounts to get around a provider's limits can be against its terms, which is yours to check.
 
 ## Audit log
 
@@ -614,7 +628,7 @@ What it does not do, and what to know before relying on it:
 
 **Large responses are relayed but not understood.** A JSON response or SSE event above `limits.max_inspect_bytes` is forwarded with outcome `unknown` (or refused, for a `tools/list` that needed filtering).
 
-**No TLS.** mcpwho listens on plain HTTP and expects TLS to be terminated in front of it. It sends no CORS headers and does not answer preflight requests, so listing an origin in `allowed_origins` stops mcpwho from refusing that origin but does not by itself make a cross-origin browser client work; browser-based clients also cannot fetch the resource metadata cross-origin. Resource metadata exists only at each route's own path; there is no document at the bare `/.well-known/oauth-protected-resource` unless a route is published at `/`.
+**No TLS.** mcpwho listens on plain HTTP and expects TLS to be terminated in front of it. MCP endpoints and the resource metadata send no CORS headers and do not answer preflight requests (only the `login` endpoints for metadata, registration and tokens do), so listing an origin in `allowed_origins` stops mcpwho from refusing that origin but does not by itself make a cross-origin browser client work; browser-based clients also cannot fetch the resource metadata cross-origin. Resource metadata exists only at each route's own path; there is no document at the bare `/.well-known/oauth-protected-resource` unless a route is published at `/`.
 
 **Not measured.** There are no benchmarks. The proxy parses every request body and, for JSON responses, reads the whole response before sending it; the cost of that has not been quantified.
 
@@ -626,9 +640,12 @@ The automated tests and `make demo` run against the fake MCP server in this repo
 
 On 2026-12-22 mcpwho was exercised manually, outside CI, in front of servers built with the official Python MCP SDK: `mcp` 1.30.0 speaking protocol 2025-11-25, and `mcp` 2.4.0 speaking 2026-07-28. The clients were the SDK's own. In the four client/server combinations these worked: discovery or `initialize`, `tools/list` filtering, `tools/call`, SSE progress, `resources/read`, a policy denial surfacing as an error in the client, and verification of the audit chain afterwards. That run is not repeated by CI.
 
+On 2026-12-23 the sign-in flow in `examples/login.yaml` was driven once, outside CI, with headless Chromium against the three local processes of [Try sign-in locally](#try-sign-in-locally): approval ending at the client with a code that the token endpoint exchanged and the proxy accepted, denial ending at the client with `access_denied`, and an account outside the allowed domain ending on the refusal page. The browser reported no Content-Security-Policy violation on the redirects that follow the consent form. The same day, Google's published discovery document and signing keys were fetched once: the default endpoints match it and the keys (RS256) load.
+
 Not tested:
 
 - Claude Code or Claude Desktop as clients.
+- The consent page in Firefox or Safari, or over https, where the cookies take the `__Host-` prefix.
 - Sign-in against Google itself. The `login` flow is tested against a fake OpenID Connect provider in this repository; the real consent screen, a real Workspace `hd` claim and Google's token endpoint have not been in the loop.
 - A real MCP client going through the sign-in flow.
 - A real identity provider (Keycloak, Entra ID, Okta).

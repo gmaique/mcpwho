@@ -1,0 +1,49 @@
+# Sign-in, groups and a credential pool on one machine, with stand-ins for
+# Google (examples/fakeidp) and for the MCP server (examples/fakemcp). See
+# "Try sign-in locally" in the README. Not a production configuration: the
+# public URL is plain http and the identity provider signs in anyone.
+
+listen: "127.0.0.1:18080"
+public_url: http://127.0.0.1:18080
+
+login:
+  client_id: fake-client
+  client_secret: fake-secret
+  allowed_domains: [example.com]
+  endpoints:
+    authorization_url: http://127.0.0.1:19102/auth
+    token_url: http://127.0.0.1:19102/token
+    jwks_url: http://127.0.0.1:19102/certs
+
+auth:
+  required_scopes: [mcp:call]
+  scopes_supported: [mcp:call]
+
+upstreams:
+  - name: demo
+    prefix: /mcp/demo
+    url: http://127.0.0.1:19101/mcp
+    headers:
+      Authorization: Bearer demo-upstream-token
+    # Both entries are the same account here; a real pool has one per account.
+    credentials:
+      - name: account-a
+        headers: {X-Account: a}
+      - name: account-b
+        headers: {X-Account: b}
+
+audit:
+  path: mcpwho-login-demo-audit.jsonl
+
+policy:
+  default: deny
+  groups:
+    sre: [alice@example.com]
+    staff: ["*@example.com"]
+  rules:
+    - groups: [sre]
+      allow: ["*"]
+    - groups: [staff]
+      allow: [echo, add, whoami]
+    - agents: ["*"]
+      deny: ["delete_*"]

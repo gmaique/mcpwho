@@ -2,9 +2,8 @@ package app
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -32,10 +31,11 @@ import (
 )
 
 // fakeGoogle is an OpenID Connect provider that signs in whoever the test
-// says is sitting at the browser, without asking.
+// says is sitting at the browser, without asking. It signs ID tokens with
+// RS256, as Google does.
 type fakeGoogle struct {
 	srv *httptest.Server
-	key *ecdsa.PrivateKey
+	key *rsa.PrivateKey
 
 	mu     sync.Mutex
 	person jwt.MapClaims // claims of the next sign-in
@@ -44,7 +44,7 @@ type fakeGoogle struct {
 
 func newFakeGoogle(t *testing.T) *fakeGoogle {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +75,7 @@ func newFakeGoogle(t *testing.T) *fakeGoogle {
 			http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
 			return
 		}
-		tok := jwt.NewWithClaims(jwt.SigningMethodES256, claims)
+		tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
 		tok.Header["kid"] = "g1"
 		signed, _ := tok.SignedString(g.key)
 		_ = json.NewEncoder(w).Encode(map[string]string{"id_token": signed})

@@ -88,6 +88,21 @@ func (p *credentialPool) pick(tried map[int]bool) (int, bool) {
 	return 0, false
 }
 
+// hasUntried reports whether a call that was just refused has another
+// credential to go to: one it has not tried and that is not set aside. It
+// does not take a turn in the rotation.
+func (p *credentialPool) hasUntried(tried map[int]bool) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.now()
+	for i := range p.creds {
+		if !tried[i] && !now.Before(p.until[i]) {
+			return true
+		}
+	}
+	return false
+}
+
 // index finds a credential by name, for calls pinned to the one their
 // session was opened with.
 func (p *credentialPool) index(name string) (int, bool) {
