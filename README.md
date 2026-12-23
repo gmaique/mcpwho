@@ -1,10 +1,19 @@
 # mcpwho
 
-A small gateway for [Model Context Protocol](https://modelcontextprotocol.io) servers over Streamable HTTP: one address for a team's MCP servers, sign-in with Google, rules for who may call what, and a record of who did.
+[![ci](https://github.com/gmaique/mcpwho/actions/workflows/ci.yml/badge.svg)](https://github.com/gmaique/mcpwho/actions/workflows/ci.yml)
+[![Go 1.25+](https://img.shields.io/badge/go-1.25%2B-00ADD8?logo=go&logoColor=white)](go.mod)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-When an agent calls a tool on an MCP server, the server's logs usually say that *a request arrived*. They rarely say which agent sent it, which person that agent was acting for, or whether that pairing was allowed to call that tool. The MCP specification requires OAuth for HTTP transports, but it defines no audit trail, no per-call agent or user identity, and no rate limiting; each server is left to work that out. mcpwho sits in front of one or more MCP servers, authenticates every call, and writes down an answer to "who called what" that can be checked afterwards.
+A small gateway for [Model Context Protocol](https://modelcontextprotocol.io) servers over Streamable HTTP: one place to put a team's MCP servers behind, with sign-in with Google, rules for who may call what, and a record of who did.
 
-MCP gateways are a crowded field: agentgateway (a Linux Foundation project), IBM ContextForge, ToolHive, Teleport and Pomerium are general ones, and products such as mcpgate ship dozens of built-in integrations with an admin interface. mcpwho is none of that. It is one Go binary and one YAML file, with no database, no interface and no integrations of its own: it stands in front of MCP servers that already exist. What it does, for a team that wants to share a few of them:
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.png">
+  <img src="docs/architecture-light.png" alt="MCP clients reach mcpwho at one path per upstream, /mcp/grafana and /mcp/metrics. On each path a call goes through sign-in and token check, then policy by person, group and tool, then the upstream credential, one of a pool taken in turn for the metrics server, and on to that MCP server. Google is asked only who the person is. Every call on every route is written to a hash-chained audit log and counted in Prometheus metrics.">
+</picture>
+
+Each upstream keeps its own path and its own sign-in. mcpwho does not merge the tools of several servers into one list.
+
+For a team that wants to share a few MCP servers:
 
 - people sign in with their Google account, restricted to your domain or to a list of addresses;
 - each MCP server and its credentials are registered once, in the configuration, and nobody else handles the secrets;
@@ -12,11 +21,21 @@ MCP gateways are a crowded field: agentgateway (a Linux Foundation project), IBM
 - an upstream can have several credentials, used in turn, so that one account's rate limit is not the team's;
 - every call is recorded with the person, the client they used, the decision and the outcome, in a hash-chained log.
 
-It holds the credentials itself, so it cannot front an upstream that needs each user's own token. It is maintained by one person and has not run in production anywhere; [Related projects](#related-projects) says when to pick something else.
+This is what `mcpwho audit report` prints after two people signed in and made a few calls in the [local trial](#try-sign-in-locally), unedited:
+
+![Terminal output of mcpwho audit report: the chain verifies over 14 records; a table of calls per client, person, upstream and tool with errors, denials and latency; a table of calls per upstream credential, 6 on account-a and 5 on account-b; and a table of denials per person and reason](docs/audit-report.png)
+
+It is one Go binary and one YAML file, with no database, no interface and no integrations of its own: it stands in front of MCP servers that already exist. It holds the credentials itself, so it cannot front an upstream that needs each user's own token. It is maintained by one person and has not run in production anywhere.
+
+**Status:** a first version. Sign-in, groups and credential pools have run only against a fake identity provider and a fake MCP server; no person has signed in through Google with it yet. Read [what was and was not tested](#what-has-been-tested) and the [limitations](#threat-model-and-limitations) before relying on it.
+
+## Why
+
+When an agent calls a tool on an MCP server, the server's logs usually say that *a request arrived*. They rarely say which agent sent it, which person that agent was acting for, or whether that pairing was allowed to call that tool. The MCP specification requires OAuth for HTTP transports, but it defines no audit trail, no per-call agent or user identity, and no rate limiting; each server is left to work that out. mcpwho sits in front of one or more MCP servers, authenticates every call, and writes down an answer to "who called what" that can be checked afterwards.
 
 For each call it records the authenticated agent (the OAuth client), the end user (the token subject), the delegation chain if there is one, the method and tool, the argument keys and a hash of the arguments, the policy decision, and the outcome. Records go to an append-only JSONL file in which each line commits to the previous one.
 
-Status: a first version. Sign-in, groups and credential pools were added on 2026-12-23 and have been run only against a fake identity provider and a fake MCP server; no person has signed in through Google with it yet. CI runs everything only against fakes that live in this repository. On 2026-12-22 it was also exercised by hand, outside CI, in front of servers built with the official Python MCP SDK and driven by that SDK's own clients; [what was and was not tested](#what-has-been-tested) is listed below. See [Limitations](#threat-model-and-limitations) before relying on it.
+MCP gateways are a crowded field: agentgateway (a Linux Foundation project), IBM ContextForge, ToolHive, Teleport and Pomerium are general ones, and products such as mcpgate ship dozens of built-in integrations with an admin interface. mcpwho is none of that; [Related projects](#related-projects) says when to pick something else.
 
 ## What it does
 
@@ -100,6 +119,34 @@ login:
   allowed_emails: [contractor@example.org] # and these single accounts
   signing_key_file: /var/lib/mcpwho/token-key.pem
   state_file: /var/lib/mcpwho/login.json
+```
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor P as Person
+    participant C as MCP client
+    participant M as mcpwho
+    participant G as Google
+    participant U as MCP server
+    C->>M: call without a token
+    M-->>C: 401, pointer to the metadata
+    C->>M: read metadata, register (/oauth/register)
+    C->>P: open browser at /oauth/authorize (PKCE)
+    P->>M: consent page: approve this client
+    M->>G: redirect to Google sign-in
+    P->>G: sign in
+    G-->>M: /oauth/callback with a code
+    M->>G: exchange the code, verify the ID token
+    Note over M: admit by domain or e-mail list
+    M-->>C: redirect with mcpwho's own code
+    C->>M: /oauth/token (code, PKCE verifier)
+    M-->>C: access token (1h) and refresh token
+    C->>M: tools/call with the access token
+    Note over M: policy, rate limit, audit record
+    M->>U: same call with the upstream credential
+    U-->>M: result
+    M-->>C: result
 ```
 
 A complete file is in [`examples/team.yaml`](examples/team.yaml). To set it up:
