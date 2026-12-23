@@ -8,26 +8,27 @@ A small gateway for [Model Context Protocol](https://modelcontextprotocol.io) se
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.png">
-  <img src="docs/architecture-light.png" alt="MCP clients reach mcpwho at one path per upstream, /mcp/grafana and /mcp/metrics. On each path a call goes through sign-in and token check, then policy by person, group and tool, then the upstream credential, one of a pool taken in turn for the metrics server, and on to that MCP server. Google is asked only who the person is. Every call on every route is written to a hash-chained audit log and counted in Prometheus metrics.">
+  <img src="docs/architecture-light.png" alt="MCP clients reach mcpwho either at /mcp, one address and one sign-in for every tool, published as grafana__ and metrics__ followed by the tool name, or at one path per upstream, /mcp/grafana and /mcp/metrics. Either way a call goes through sign-in and token check, then policy by person, group and tool, then the upstream credential, one of a pool taken in turn for the metrics server, and on to that MCP server. Google is asked only who the person is. Every call on every route is written to a hash-chained audit log and counted in Prometheus metrics.">
 </picture>
 
-Each upstream keeps its own path and its own sign-in. mcpwho does not merge the tools of several servers into one list.
+Each upstream has its own path and its own sign-in. With `aggregate`, one more path publishes the tools of all of them together behind a single sign-in; see [One address for several upstreams](#one-address-for-several-upstreams).
 
 For a team that wants to share a few MCP servers:
 
 - people sign in with their Google account, restricted to your domain or to a list of addresses;
 - each MCP server and its credentials are registered once, in the configuration, and nobody else handles the secrets;
 - rules say which people and groups may call which tools on which server;
+- one address can publish the tools of all of them, so a person adds one server to their client and signs in once;
 - an upstream can have several credentials, used in turn, so that one account's rate limit is not the team's;
 - every call is recorded with the person, the client they used, the decision and the outcome, in a hash-chained log.
 
-This is what `mcpwho audit report` prints after two people signed in and made a few calls in the [local trial](#try-sign-in-locally), unedited:
+This is what `mcpwho audit report` prints after two people signed in at the aggregate address of the [local trial](#try-sign-in-locally) with the official Python SDK client and made a few calls, unedited. The rows with upstream `all` are what the aggregate answered itself; the others are calls and tool lists that went on to an upstream:
 
-![Terminal output of mcpwho audit report: the chain verifies over 14 records; a table of calls per client, person, upstream and tool with errors, denials and latency; a table of calls per upstream credential, 6 on account-a and 5 on account-b; and a table of denials per person and reason](docs/audit-report.png)
+![Terminal output of mcpwho audit report: the chain verifies over 16 records; a table of calls per client, person, upstream and method, with the handshake and tool list on the aggregate "all" and the tool calls on the upstreams demo and sandbox, two of them denied; a table of calls per upstream credential, 3 on account-a and 2 on account-b; and a table of denials per person and reason](docs/audit-report.png)
 
 It is one Go binary and one YAML file, with no database, no interface and no integrations of its own: it stands in front of MCP servers that already exist. It holds the credentials itself, so it cannot front an upstream that needs each user's own token. It is maintained by one person and has not run in production anywhere.
 
-**Status:** a first version. Sign-in, groups and credential pools have run only against a fake identity provider and a fake MCP server; no person has signed in through Google with it yet. Read [what was and was not tested](#what-has-been-tested) and the [limitations](#threat-model-and-limitations) before relying on it.
+**Status:** a first version. Sign-in, groups, credential pools and the aggregate address have run only against a fake identity provider and a fake MCP server; no person has signed in through Google with it yet. Read [what was and was not tested](#what-has-been-tested) and the [limitations](#threat-model-and-limitations) before relying on it.
 
 ## Why
 
@@ -46,6 +47,7 @@ MCP gateways are a crowded field: agentgateway (a Linux Foundation project), IBM
 - Refuses, with 403 and before authentication, any request whose `Origin` header is not in `allowed_origins`. The list is empty by default, so by default every request that carries an `Origin` header is refused; requests without one (anything that is not a browser) are not affected.
 - Parses each JSON-RPC message and, for revision 2026-07-28, enforces that the `Mcp-Method`, `Mcp-Name` and `MCP-Protocol-Version` headers match the body (HTTP 400, JSON-RPC error `-32020` otherwise).
 - Applies tool allow/deny rules by agent, by user and by group of users, and token-bucket rate limits keyed by agent, by user, and by agent and tool. Hides tools a caller may not call from `tools/list` responses.
+- With `aggregate` configured, publishes the tools of several upstreams at one more address, as `<upstream>__<tool>`, and sends each call to the upstream its name points at. See [One address for several upstreams](#one-address-for-several-upstreams).
 - Holds the upstream credentials itself, so they are registered once and nobody on the team sees them. An upstream can have a pool of them: calls take them in turn, one that the upstream answers 429 to is set aside until its `Retry-After` passes, and the audit record names the one used.
 - Relays JSON and SSE responses. SSE is forwarded chunk by chunk with a flush after each. Nothing is held back, with one exception: a `tools/list` stream that policy has to filter is forwarded event by event.
 - Writes one hash-chained audit record per call. `mcpwho audit verify` checks the chain, `mcpwho audit report` aggregates it.
@@ -188,7 +190,7 @@ go run ./examples/fakeidp --listen 127.0.0.1:19102 &
 go run ./cmd/mcpwho serve --config examples/login.yaml
 ```
 
-Then add `http://127.0.0.1:18080/mcp/demo` to an MCP client as an HTTP server. The client is sent to the consent page below, then to the fake sign-in. `alice@example.com` with domain `example.com` is in the `sre` group and may call every tool except `delete_*`; any other address of `example.com` may call `echo`, `add` and `whoami`; a domain other than `example.com` is refused. `mcpwho audit report mcpwho-login-demo-audit.jsonl` shows who called what and with which of the two upstream credentials.
+Then add `http://127.0.0.1:18080/mcp` to an MCP client as an HTTP server. That is the aggregate address: it publishes the tools of the two upstreams in the file, `demo` and `sandbox` (the same fake server twice), as `demo__echo`, `sandbox__echo` and so on. `http://127.0.0.1:18080/mcp/demo` is one upstream alone. The client is sent to the consent page below, then to the fake sign-in. `alice@example.com` with domain `example.com` is in the `sre` group and may call every tool except `delete_*`; any other address of `example.com` may call `echo`, `add` and `whoami`; a domain other than `example.com` is refused. `mcpwho audit report mcpwho-login-demo-audit.jsonl` shows who called what and with which of the two upstream credentials.
 
 ![The consent page: the application's self-declared name, where the browser will be sent, the upstream being accessed, the scopes, and Approve and Deny buttons](docs/consent.png)
 
@@ -436,6 +438,11 @@ Duplicate object keys, and member names that differ from the expected ones only 
 | `upstreams[].credentials[]` | | A pool of credentials instead of `bearer_token`: each has a `name` (letters, digits, `.`, `-`, `_`) and a `bearer_token` or `headers`. See [Credential pools](#credential-pools). |
 | `upstreams[].credential_cooldown` | `1m` | How long a credential is set aside after a 429, 401 or 403 that carries no `Retry-After`. |
 | `upstreams[].response_header_timeout` | `2m` | Time allowed for the upstream to start responding. |
+| `aggregate.prefix` | unset | Path of one more address that publishes the tools of several upstreams together. Without it there is no such address. |
+| `aggregate.name` | `all` | Name of that address in the audit log (`via`) and on the consent page. |
+| `aggregate.upstreams` | all | Names of the upstreams behind it. Each must be 1 to 32 letters, digits, dashes or underscores. |
+| `aggregate.separator` | `__` | What stands between the upstream's name and the tool's name. |
+| `aggregate.timeout` | `10s` | Time allowed for each upstream's part of a `tools/list`, and for opening a session on an upstream. |
 | `audit.path` | `mcpwho-audit.jsonl` | The audit log. |
 | `audit.log_argument_values` | `false` | Also store raw tool arguments. |
 | `audit.sync` | `false` | `fsync` after every record. |
@@ -500,6 +507,38 @@ When any rule exists or the default is `deny`, `tools/list` responses are rewrit
 
 Rate limits are token buckets: `{rate: 60, per: 1m, burst: 10}` refills one token per second and holds at most ten.
 
+### One address for several upstreams
+
+```yaml
+upstreams:
+  - name: grafana
+    prefix: /mcp/grafana
+    url: https://grafana-mcp.internal.example.com/mcp
+  - name: metrics
+    prefix: /mcp/metrics
+    url: https://metrics-mcp.internal.example.com/mcp
+aggregate:
+  prefix: /mcp
+```
+
+With this, `https://mcp.example.com/mcp` is an MCP server of its own, with its own sign-in, whose tools are those of every upstream: `grafana__search_dashboards`, `metrics__query` and so on. Each upstream keeps its own address as well. A token for the aggregate is not accepted at an upstream's own address, nor the reverse.
+
+mcpwho is the server at that address. It answers `initialize`, `server/discover` and `ping` itself. For `tools/list` it asks every upstream at once, drops the tools the caller may not call, renames the rest and returns one list; an upstream that fails or takes longer than `aggregate.timeout` is left out of the list, and named in the audit record, instead of failing it for the others. A `tools/call` goes to the upstream its name starts with, under the tool's own name.
+
+Nothing changes in the rules. Policy, rate limits, the credential pool, the identity assertion and the audit record all see the upstream and the tool's own name, so `deny: ["delete_*"]` covers `grafana__delete_dashboard`, and a rule with `upstreams: [grafana]` applies at both addresses. A rule that names the aggregate itself is refused when the configuration is loaded, because it would never match.
+
+For clients on revisions that have sessions, the client's session is with mcpwho, which opens its own session on an upstream the first time the client's session needs it. That session is the proxy's, so when the upstream forgets it, or rate limits the account it was opened with while another account of the pool is free, the proxy opens a new one and sends the call again; the client does not notice.
+
+What it does not do:
+
+- It aggregates tools only. `resources/*` and `prompts/*` are answered with "method not found" there; use the upstream's own address for those.
+- Requests a server sends back to the client inside a call (sampling, elicitation, in revisions before 2026-07-28) reach the client, but the client's answer cannot be routed to the upstream that asked and is dropped.
+- Notifications from the client, `notifications/cancelled` included, are accepted and not passed on. A call cancelled that way keeps running upstream; closing the connection still cancels it.
+- Tool-list changes on an upstream are not announced; the client sees them the next time it lists tools.
+- Published names are longer than the tool's own by the upstream's name and the separator. A client that limits tool names to 64 characters, and prefixes them with its own name for the server, may refuse a long one.
+
+In the audit log a call that arrived this way has `via` set to the aggregate's name. A `tools/list` there produces one record for the list and one for each upstream asked, so the credential used on each is accounted for. The handshake the proxy does with an upstream to open a session is not recorded.
+
 ### Credential pools
 
 ```yaml
@@ -519,7 +558,7 @@ Calls take the credentials in turn. When the upstream answers 429, 401 or 403 to
 
 When every credential is set aside, a call still tries the one that comes back soonest, once. If that is refused too, the client gets the upstream's own 429 with its `Retry-After`; a 401 or 403 becomes a 502, as with a single credential.
 
-For clients on revisions that have sessions (before 2026-07-28), the credential is chosen at `initialize` and every later request of that session uses the same one, because an upstream session belongs to the account that opened it. Such a request is not moved to another credential when its own is rate limited; it gets the 429.
+For clients on revisions that have sessions (before 2026-07-28), the credential is chosen at `initialize` and every later request of that session uses the same one, because an upstream session belongs to the account that opened it. Such a request is not moved to another credential when its own is rate limited; it gets the 429. The [aggregate address](#one-address-for-several-upstreams) is the exception, because there the session on the upstream is the proxy's own.
 
 The audit record has `credential` (the name, never the secret) and `credential_retries` (how many credentials were refused before it). `mcpwho audit report` adds a table of calls per credential, and `mcpwho_upstream_credential_requests_total{upstream,credential,result}` counts `ok`, `rate_limited` and `rejected`.
 
@@ -534,7 +573,8 @@ One JSON object per line, one line per authenticated message. Requests that fail
 | `seq` | Position in the log, from 1. |
 | `time` | When the call finished, UTC, RFC 3339 with nanoseconds. |
 | `request_id` | Random id, also returned in `X-Mcpwho-Request-Id` and as `jti` of the identity assertion. |
-| `upstream` | Name of the upstream. |
+| `upstream` | Name of the upstream, or of the aggregate for what the aggregate answered itself. |
+| `via` | Name of the aggregate, for a call that reached the upstream through it. |
 | `credential`, `credential_retries` | For an upstream with a credential pool: the name of the credential the call went out with, and how many others the upstream refused first. Absent otherwise. |
 | `protocol_version` | Value of `MCP-Protocol-Version`, if sent. |
 | `kind` | `request`, `notification`, or `response` (a client answering a server-initiated request). |
@@ -669,6 +709,8 @@ What it does not do, and what to know before relying on it:
 
 **Policy is about tools.** Resource reads and prompt fetches are audited but not restricted. For revisions before 2026-07-28, server-initiated requests that travel inside an SSE stream (sampling, elicitation) are relayed without being audited individually. In 2026-07-28 those asks arrive as an `input_required` result, which is audited with that outcome; what the server asked for and what the client answered are not recorded, and the retries of one call are separate records.
 
+**The aggregate address is tools only, and has not met a real server.** Resources, prompts and server-to-client requests are not aggregated; see [One address for several upstreams](#one-address-for-several-upstreams) for the list. It has been run against the fake server in this repository, with the fake's own tool names; how real servers' names, schemas and session behaviour fare behind it is not known.
+
 **State is per process: one replica.** Rate-limit buckets, session bindings, credential cooldowns and sign-ins in progress are in memory, and `login.state_file` is written by one process. Two replicas each allow the full rate, and a session bound on one is unknown to the other.
 
 **Header comparison.** `Mcp-Param-*` headers are forwarded without being compared with the body; that check is left to the upstream, which has the tool schemas. `MCP-Protocol-Version` is compared with the body only when the body carries the `_meta` key. `Mcp-Name` is compared with the body value after trimming whitespace. A value in the specification's Base64 form (`=?base64?...?=`, used for names that are not plain ASCII) is decoded first; anything else is compared as sent, with no Unicode normalization.
@@ -689,12 +731,14 @@ On 2026-12-22 mcpwho was exercised manually, outside CI, in front of servers bui
 
 On 2026-12-23 the sign-in flow in `examples/login.yaml` was driven once, outside CI, with headless Chromium against the three local processes of [Try sign-in locally](#try-sign-in-locally): approval ending at the client with a code that the token endpoint exchanged and the proxy accepted, denial ending at the client with `access_denied`, and an account outside the allowed domain ending on the refusal page. The browser reported no Content-Security-Policy violation on the redirects that follow the consent form. The same day, Google's published discovery document and signing keys were fetched once: the default endpoints match it and the keys (RS256) load.
 
+Also on 2026-12-23, the client of the official Python MCP SDK (`mcp` 2.4.0) went through sign-in at the aggregate address of `examples/login.yaml`, once, outside CI: discovery of the authorization server, client registration, the authorization request with PKCE, the token exchange, `initialize` (it negotiated 2025-11-25, so with sessions), `tools/list` and tool calls to both upstreams, with a policy denial surfacing as an error in the client. The browser part was a script making the same requests: approving the consent page and typing an address into the fake sign-in. Two addresses with different rights saw different tool lists. The audit report at the top of this file is from that run.
+
 Not tested:
 
 - Claude Code or Claude Desktop as clients.
 - The consent page in Firefox or Safari, or over https, where the cookies take the `__Host-` prefix.
 - Sign-in against Google itself. The `login` flow is tested against a fake OpenID Connect provider in this repository; the real consent screen, a real Workspace `hd` claim and Google's token endpoint have not been in the loop.
-- A real MCP client going through the sign-in flow.
+- The aggregate address in front of real MCP servers.
 - A real identity provider (Keycloak, Entra ID, Okta).
 - Credential rotation against a real service's rate limiting.
 - Tools that use `x-mcp-header` and `Mcp-Param-*` against a real SDK server. Forwarding of those headers is covered only by a unit test against the fake upstream.

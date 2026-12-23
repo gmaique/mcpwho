@@ -4,7 +4,7 @@ Decisions made while building mcpwho, with what each one costs. The README says 
 
 ## Scope
 
-The project answers one question: which agent, acting for which user, called which tool. Everything in it either produces that answer (authentication, parsing, the audit log) or keeps the answer honest (policy, session binding, the rule against forwarding tokens). Gateway features that do not serve the question, such as tool aggregation, a server registry or protocol translation, were left out on purpose.
+The project answers one question: which agent, acting for which user, called which tool. Everything in it either produces that answer (authentication, parsing, the audit log) or keeps the answer honest (policy, session binding, the rule against forwarding tokens). Gateway features that do not serve the question, such as a server registry or protocol translation, were left out on purpose. Tool aggregation was left out at first too, and added on 2026-12-23 as an optional extra address: having to add one server per upstream to every client was the main obstacle to using the proxy in a team. It routes by tool name and changes nothing in what is decided or recorded, which is still the upstream and the tool's own name.
 
 ## The proxy is the resource server
 

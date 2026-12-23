@@ -4,7 +4,7 @@
 html.dark{--bg:#0d1117;--fg:#f0f6fc;--muted:#9198a1;--line:#3d444d;--card:#151b23;--accent:#4493f8;--accent-bg:#121d2f;--ok:#3fb950;--ok-bg:#12261e;--warn:#d29922;--warn-bg:#272115;--arrow:#9198a1}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.35 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
-#c{position:relative;width:1240px;height:560px;background:var(--bg)}
+#c{position:relative;width:1240px;height:626px;background:var(--bg)}
 .abs{position:absolute}
 .card{border:1px solid var(--line);background:var(--card);border-radius:10px}
 .t{font-weight:600}
@@ -15,7 +15,8 @@ code{font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace}
 #gw{border:1.5px solid var(--accent);background:var(--bg);border-radius:14px}
 #gw h1{margin:0;font-size:19px;letter-spacing:-.2px}
 .lane{border:1px dashed var(--line);border-radius:10px}
-.lane code{color:var(--accent);font-weight:600}
+.lane code,.agg code{color:var(--accent);font-weight:600}
+.agg{border:1px solid var(--accent);border-radius:10px;background:var(--accent-bg)}
 .step{border-radius:8px;padding:8px 10px;height:62px;display:flex;flex-direction:column;justify-content:center;border:1px solid var(--line);background:var(--card)}
 .step b{font-size:13px}
 .step span{font-size:12px;color:var(--muted)}
@@ -30,9 +31,9 @@ marker path{fill:var(--arrow);stroke:none}
 .lbl{font-size:12px;color:var(--muted);background:var(--bg);padding:0 4px}
 </style></head><body><div id="c">
 
-<div class="abs card col" style="left:24px;top:132px;width:196px;height:298px">
+<div class="abs card col" style="left:24px;top:150px;width:196px;height:330px">
   <div class="t">MCP clients</div>
-  <div class="m">one address and one<br>sign-in per server</div>
+  <div class="m">one address for every<br>server, or one for each</div>
   <div class="pill">IDE agent</div>
   <div class="pill">Chat application</div>
   <div class="pill">Command-line agent</div>
@@ -44,53 +45,59 @@ marker path{fill:var(--arrow);stroke:none}
   <div class="m">identity only: who is this person?</div>
 </div>
 
-<div id="gw" class="abs" style="left:290px;top:112px;width:690px;height:428px">
+<div id="gw" class="abs" style="left:290px;top:112px;width:690px;height:494px">
   <div class="abs" style="left:18px;top:12px"><h1>mcpwho</h1></div>
   <div class="abs m" style="right:18px;top:17px">one Go binary · one YAML file · no database</div>
 
-  <div class="abs lane" style="left:14px;top:48px;width:662px;height:116px">
+  <div class="abs agg" style="left:14px;top:48px;width:662px;height:52px">
+    <div class="abs" style="left:12px;top:8px"><code>/mcp</code></div>
+    <div class="abs m" style="left:12px;top:27px">one sign-in for every tool: <code style="color:var(--fg);font-weight:400">grafana__…</code>, <code style="color:var(--fg);font-weight:400">metrics__…</code>; each call then takes its server's path</div>
+  </div>
+
+  <div class="abs lane" style="left:14px;top:114px;width:662px;height:116px">
     <div class="abs" style="left:12px;top:8px"><code>/mcp/grafana</code></div>
     <div class="abs step" style="left:12px;top:40px;width:160px"><b>Sign-in and token</b><span>domain or e-mail list</span></div>
     <div class="abs step" style="left:196px;top:40px;width:176px"><b>Policy</b><span>by person, group and tool</span></div>
     <div class="abs step" style="left:396px;top:40px;width:254px"><b>Credential</b><div class="keys"><i>service-account</i></div></div>
   </div>
 
-  <div class="abs lane" style="left:14px;top:178px;width:662px;height:116px">
+  <div class="abs lane" style="left:14px;top:244px;width:662px;height:116px">
     <div class="abs" style="left:12px;top:8px"><code>/mcp/metrics</code></div>
     <div class="abs step" style="left:12px;top:40px;width:160px"><b>Sign-in and token</b><span>domain or e-mail list</span></div>
     <div class="abs step" style="left:196px;top:40px;width:176px"><b>Policy</b><span>by person, group and tool</span></div>
     <div class="abs step" style="left:396px;top:40px;width:254px"><b>Credential pool, in turn</b><div class="keys"><i>account-a</i><i class="off">b · 429</i><i>account-c</i></div></div>
   </div>
 
-  <div id="audit" class="abs" style="left:14px;top:318px;width:444px;height:94px">
+  <div id="audit" class="abs" style="left:14px;top:384px;width:444px;height:94px">
     <div class="t">Audit log</div>
     <div class="m" style="color:var(--fg)">One hash-chained record per call, on every route:<br>the person, the client, the tool, the decision,<br>the outcome and the credential that served it.</div>
   </div>
-  <div class="abs card" style="left:472px;top:318px;width:204px;height:94px;padding:10px 14px">
+  <div class="abs card" style="left:472px;top:384px;width:204px;height:94px;padding:10px 14px">
     <div class="t">Prometheus metrics</div>
     <div class="m">calls, denials, latency,<br>use of each credential</div>
   </div>
 </div>
 
-<div class="abs card col" style="left:1032px;top:189px;width:184px;height:84px">
+<div class="abs card col" style="left:1032px;top:255px;width:184px;height:84px">
   <div class="t">Grafana MCP server</div>
   <div class="m">one shared credential</div>
 </div>
-<div class="abs card col" style="left:1032px;top:319px;width:184px;height:84px">
+<div class="abs card col" style="left:1032px;top:385px;width:184px;height:84px">
   <div class="t">Metrics MCP server</div>
   <div class="m">rate limit per account</div>
 </div>
 
-<svg width="1240" height="560" viewBox="0 0 1240 560">
+<svg width="1240" height="626" viewBox="0 0 1240 626">
   <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z"/></marker></defs>
-  <line x1="220" y1="231" x2="302" y2="231" marker-end="url(#a)"/>
-  <line x1="220" y1="361" x2="302" y2="361" marker-end="url(#a)"/>
-  <line x1="478" y1="231" x2="498" y2="231" marker-end="url(#a)"/>
-  <line x1="678" y1="231" x2="698" y2="231" marker-end="url(#a)"/>
-  <line x1="478" y1="361" x2="498" y2="361" marker-end="url(#a)"/>
-  <line x1="678" y1="361" x2="698" y2="361" marker-end="url(#a)"/>
-  <line x1="956" y1="231" x2="1030" y2="231" marker-end="url(#a)"/>
-  <line x1="956" y1="361" x2="1030" y2="361" marker-end="url(#a)"/>
+  <line x1="220" y1="186" x2="302" y2="186" marker-end="url(#a)"/>
+  <line x1="220" y1="297" x2="302" y2="297" marker-end="url(#a)"/>
+  <line x1="220" y1="427" x2="302" y2="427" marker-end="url(#a)"/>
+  <line x1="478" y1="297" x2="498" y2="297" marker-end="url(#a)"/>
+  <line x1="678" y1="297" x2="698" y2="297" marker-end="url(#a)"/>
+  <line x1="478" y1="427" x2="498" y2="427" marker-end="url(#a)"/>
+  <line x1="678" y1="427" x2="698" y2="427" marker-end="url(#a)"/>
+  <line x1="956" y1="297" x2="1030" y2="297" marker-end="url(#a)"/>
+  <line x1="956" y1="427" x2="1030" y2="427" marker-end="url(#a)"/>
   <line class="d" x1="635" y1="76" x2="635" y2="110" marker-start="url(#a)" marker-end="url(#a)"/>
 </svg>
 </div></body></html>
