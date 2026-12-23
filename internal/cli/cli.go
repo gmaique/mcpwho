@@ -230,7 +230,7 @@ func tokenCommand(args []string, stdout, stderr io.Writer) error {
 	configPath := fs.String("config", "mcpwho.yaml", "configuration holding an HS256 static key")
 	agent := fs.String("agent", "", "client_id claim: the agent")
 	user := fs.String("user", "", "sub claim: the end user")
-	upstream := fs.String("upstream", "", "upstream whose resource URL becomes the audience (default: the first)")
+	upstream := fs.String("upstream", "", "upstream, or aggregate, whose resource URL becomes the audience (default: the first upstream)")
 	scope := fs.String("scope", "", "space-separated scopes")
 	ttl := fs.Duration("ttl", 10*time.Minute, "token lifetime")
 	var actors stringList
@@ -274,20 +274,24 @@ func mint(cfg *config.Config, req mintRequest) (string, error) {
 		return "", errors.New("the configuration has no HS256 static key; token mint only works against a development configuration")
 	}
 
-	upstream := cfg.Upstreams[0]
+	prefix := cfg.Upstreams[0].Prefix
 	if req.Upstream != "" {
 		found := false
 		for _, u := range cfg.Upstreams {
 			if u.Name == req.Upstream {
-				upstream, found = u, true
+				prefix, found = u.Prefix, true
 			}
 		}
+		// The aggregate is a resource of its own, with its own audience.
+		if a := cfg.Aggregate; !found && a != nil && a.Name == req.Upstream {
+			prefix, found = a.Prefix, true
+		}
 		if !found {
-			return "", fmt.Errorf("no upstream named %q in the configuration", req.Upstream)
+			return "", fmt.Errorf("no upstream or aggregate named %q in the configuration", req.Upstream)
 		}
 	}
-	audience := cfg.PublicURL + upstream.Prefix
-	if upstream.Prefix == "/" {
+	audience := cfg.PublicURL + prefix
+	if prefix == "/" {
 		audience = cfg.PublicURL
 	}
 

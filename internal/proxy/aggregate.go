@@ -20,7 +20,8 @@ import (
 )
 
 // An aggregate route is one address for several upstreams. The proxy is the
-// MCP server there: it answers the handshake itself, publishes the tools of
+// MCP server there, in the revisions that have sessions: it answers the
+// handshake itself, publishes the tools of
 // every member under "<member><separator><tool>", and sends each tools/call
 // to the member the name points at. Policy, the credential pool, the audit
 // record and the identity assertion all work on the member and on the tool's
@@ -44,7 +45,10 @@ const (
 	methodPing     = "ping"
 
 	codeMethodNotFound = -32601
-	codeInvalidParams  = -32602
+	// codeUnsupportedRevision is the error MCP 2026-07-28 defines for a
+	// protocol version the server does not speak.
+	codeUnsupportedRevision = -32022
+	codeInvalidParams       = -32602
 
 	// maxListPages bounds how many pages of one upstream's tools/list are
 	// followed, so a server that never ends its list cannot hold a request.
@@ -159,8 +163,23 @@ func (s *aggregateSession) forget(name, id string) {
 }
 
 func (p *Proxy) serveAggregate(c *call, r *http.Request, body []byte) {
+	if c.msg.Method == methodDiscover {
+		// Naming only revisions with sessions is how a server tells a client
+		// of a later one to fall back to initialize.
+		p.answer(c, map[string]any{
+			"supportedVersions": sessionRevisions,
+			"capabilities":      aggregateCapabilities(),
+			"serverInfo":        p.serverInfo(),
+			"resultType":        "complete",
+		})
+		return
+	}
+	if !mcp.HasSessions(c.rec.ProtocolVersion) {
+		p.unsupportedRevision(c)
+		return
+	}
 	var sess *aggregateSession
-	if mcp.HasSessions(c.rec.ProtocolVersion) && c.msg.Method != mcp.MethodInitialize {
+	if c.msg.Method != mcp.MethodInitialize {
 		var ok bool
 		if sess, ok = p.aggregateSessionOf(c, r); !ok {
 			return
@@ -178,12 +197,6 @@ func (p *Proxy) serveAggregate(c *call, r *http.Request, body []byte) {
 		c.out.WriteHeader(http.StatusAccepted)
 	case c.msg.Method == mcp.MethodInitialize:
 		p.aggregateInitialize(c, body)
-	case c.msg.Method == methodDiscover:
-		p.answer(c, map[string]any{
-			"supportedVersions": append([]string{mcp.RevisionStateless}, sessionRevisions...),
-			"capabilities":      aggregateCapabilities(),
-			"serverInfo":        p.serverInfo(),
-		})
 	case c.msg.Method == methodPing:
 		p.answer(c, map[string]any{})
 	case c.msg.Method == mcp.MethodToolsList:
@@ -193,6 +206,21 @@ func (p *Proxy) serveAggregate(c *call, r *http.Request, body []byte) {
 	default:
 		p.answerError(c, codeMethodNotFound, "this endpoint aggregates tools only; "+c.msg.Method+" is not available here")
 	}
+}
+
+// unsupportedRevision refuses a request made in a revision without sessions.
+// An aggregate speaks only the revisions that have them: there the proxy can
+// hold a session of its own with each member in whatever revision the member
+// speaks. Without sessions it would have to pass the client's revision on to
+// members that may not know it, and to answer in a form it has not been
+// tested to produce.
+func (p *Proxy) unsupportedRevision(c *call) {
+	code := codeUnsupportedRevision
+	c.rec.Outcome = audit.OutcomeInvalid
+	c.rec.RPCErrorCode = &code
+	c.rec.Detail = "revision " + c.rec.ProtocolVersion + " is not spoken on an aggregate endpoint"
+	writeRPCError(c.out, http.StatusBadRequest, c.messageID(), code, "unsupported protocol version",
+		map[string]any{"supported": sessionRevisions, "requested": c.rec.ProtocolVersion})
 }
 
 func aggregateCapabilities() map[string]any {
@@ -306,17 +334,12 @@ func (p *Proxy) aggregateCall(c *call, r *http.Request, body []byte, sess *aggre
 
 	for attempt := 0; ; attempt++ {
 		req := r.Clone(r.Context())
-		if req.Header.Get(mcp.HeaderName) != "" {
-			req.Header.Set(mcp.HeaderName, mcp.EncodeName(tool))
+		opened, ok := p.openMember(r.Context(), c.id, aggregate.Name, sess, member)
+		if !ok {
+			p.upstreamFailed(c, "could not open a session on the upstream")
+			return
 		}
-		var opened memberLink
-		if sess != nil {
-			if opened, ok = p.openMember(r.Context(), c.id, aggregate.Name, sess, member); !ok {
-				p.upstreamFailed(c, "could not open a session on the upstream")
-				return
-			}
-			useMemberSession(c, req, opened)
-		}
+		useMemberSession(c, req, opened)
 		resp := p.send(c, req, renamed)
 		if resp == nil {
 			return
@@ -326,7 +349,7 @@ func (p *Proxy) aggregateCall(c *call, r *http.Request, body []byte, sess *aggre
 		// the account it was opened with need not reach the client while
 		// another account is free: the proxy opens a session with that one.
 		limited := resp.StatusCode == http.StatusTooManyRequests && member.pool.hasUntried(nil)
-		if sess != nil && attempt == 0 && (forgotten || limited) {
+		if attempt == 0 && (forgotten || limited) {
 			// Either answer says the member did not act on the call.
 			drain(resp)
 			sess.forget(member.Name, opened.id)
@@ -562,14 +585,11 @@ func (p *Proxy) listMember(ctx context.Context, c *call, r *http.Request, body [
 			return fail("could not build the request")
 		}
 		req := r.Clone(ctx)
-		var opened memberLink
-		if sess != nil {
-			var ok bool
-			if opened, ok = p.openMember(ctx, c.id, aggregate.Name, sess, member); !ok {
-				return fail("could not open a session on the upstream")
-			}
-			useMemberSession(leg, req, opened)
+		opened, ok := p.openMember(ctx, c.id, aggregate.Name, sess, member)
+		if !ok {
+			return fail("could not open a session on the upstream")
 		}
+		useMemberSession(leg, req, opened)
 		resp := p.send(leg, req, pageBody)
 		if resp == nil {
 			return fail("no response")
@@ -577,7 +597,7 @@ func (p *Proxy) listMember(ctx context.Context, c *call, r *http.Request, body [
 		leg.out.status = resp.StatusCode
 		if resp.StatusCode != http.StatusOK {
 			drain(resp)
-			if sess != nil && resp.StatusCode == http.StatusNotFound {
+			if resp.StatusCode == http.StatusNotFound {
 				sess.forget(member.Name, opened.id)
 			}
 			return fail("upstream answered " + strconv.Itoa(resp.StatusCode))

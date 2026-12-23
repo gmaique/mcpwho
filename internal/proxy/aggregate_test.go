@@ -106,6 +106,34 @@ type aggregateOptions struct {
 type aggregateHarness struct {
 	*harness
 	alpha, beta *member
+	sessions    map[string]string // token -> client session on the aggregate
+}
+
+// rpc sends a request inside the token's session on the aggregate, opening
+// the session first if the token has none.
+func (a *aggregateHarness) rpc(token, body string) *http.Response {
+	a.t.Helper()
+	if a.sessions == nil {
+		a.sessions = map[string]string{}
+	}
+	sessionID, ok := a.sessions[token]
+	if !ok {
+		sessionID = a.initialize(token)
+		a.sessions[token] = sessionID
+	}
+	return a.send(request{token: token, revision: "2025-06-18", body: body, headers: map[string]string{mcp.HeaderSessionID: sessionID}})
+}
+
+// work returns the audit records other than the client's own handshake.
+func (a *aggregateHarness) work() []audit.Record {
+	a.t.Helper()
+	var out []audit.Record
+	for _, r := range a.records() {
+		if r.Method != mcp.MethodInitialize {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // newAggregateHarness serves two upstreams, alpha and beta, at their own
@@ -266,7 +294,7 @@ func TestAggregateCallReachesTheMemberUnderItsOwnName(t *testing.T) {
 	a := newAggregateHarness(t, aggregateOptions{policy: allowAll})
 	token := a.token("ide", "alice")
 
-	resp := a.send(request{token: token, revision: stateless, body: aggCall(1, "alpha__echo", `{"text":"hi"}`)})
+	resp := a.rpc(token, aggCall(1, "alpha__echo", `{"text":"hi"}`))
 	out := a.decode(resp)
 	if resp.StatusCode != http.StatusOK || out.Error != nil {
 		t.Fatalf("status %d, error %+v", resp.StatusCode, out.Error)
@@ -279,9 +307,6 @@ func TestAggregateCallReachesTheMemberUnderItsOwnName(t *testing.T) {
 	if len(calls) != 1 || calls[0].name != "echo" {
 		t.Fatalf("alpha received %+v, want one call named echo", calls)
 	}
-	if got := calls[0].header.Get(mcp.HeaderName); got != "echo" {
-		t.Errorf("Mcp-Name sent to the member = %q, want echo", got)
-	}
 	if got := calls[0].header.Get("Authorization"); got != "Bearer "+upstreamToken {
 		t.Errorf("the member did not receive the proxy's credential: %q", got)
 	}
@@ -289,7 +314,7 @@ func TestAggregateCallReachesTheMemberUnderItsOwnName(t *testing.T) {
 		t.Errorf("beta received %d calls", n)
 	}
 
-	recs := a.records()
+	recs := a.work()
 	if len(recs) != 1 {
 		t.Fatalf("%d records, want 1", len(recs))
 	}
@@ -309,7 +334,7 @@ func TestAggregatePolicySeesTheMemberAndTheRealToolName(t *testing.T) {
 	token := a.token("ide", "alice")
 
 	for _, tool := range []string{"alpha__delete_record", "beta__echo"} {
-		resp := a.send(request{token: token, revision: stateless, body: aggCall(1, tool, `{}`)})
+		resp := a.rpc(token, aggCall(1, tool, `{}`))
 		out := a.decode(resp)
 		if out.Error == nil || out.Error.Code != mcp.CodePolicyDenied {
 			t.Errorf("%s: want a policy denial, got status %d %+v %s", tool, resp.StatusCode, out.Error, out.Result)
@@ -319,12 +344,12 @@ func TestAggregatePolicySeesTheMemberAndTheRealToolName(t *testing.T) {
 		t.Errorf("%d denied calls reached an upstream", n)
 	}
 	// The same tool name on the other member is a different tool.
-	resp := a.send(request{token: token, revision: stateless, body: aggCall(2, "alpha__echo", `{"text":"ok"}`)})
+	resp := a.rpc(token, aggCall(2, "alpha__echo", `{"text":"ok"}`))
 	if out := a.decode(resp); out.Error != nil {
 		t.Errorf("alpha__echo: %+v", out.Error)
 	}
 
-	recs := a.records()
+	recs := a.work()
 	if recs[0].Upstream != "alpha" || recs[0].Name != "delete_record" || recs[0].DenyReason != policy.ReasonToolDenied {
 		t.Errorf("first denial recorded as upstream %q name %q reason %q", recs[0].Upstream, recs[0].Name, recs[0].DenyReason)
 	}
@@ -341,7 +366,7 @@ func TestAggregateListMergesFiltersAndRenames(t *testing.T) {
 			{Agents: []string{"*"}, Upstreams: []string{"beta"}, Deny: []string{"echo"}},
 		},
 	}})
-	resp := a.send(request{token: a.token("ide", "alice"), revision: stateless, body: aggList})
+	resp := a.rpc(a.token("ide", "alice"), aggList)
 	out := a.decode(resp)
 	if out.Error != nil {
 		t.Fatalf("%+v", out.Error)
@@ -354,7 +379,7 @@ func TestAggregateListMergesFiltersAndRenames(t *testing.T) {
 		t.Errorf("tools = %v\nwant    %v", got, want)
 	}
 
-	recs := a.records()
+	recs := a.work()
 	if len(recs) != 3 {
 		t.Fatalf("%d records, want one per member and one for the list", len(recs))
 	}
@@ -534,7 +559,7 @@ func TestAggregateListLeavesOutAMemberThatFails(t *testing.T) {
 	token := a.token("ide", "alice")
 	a.beta.set(func(m *member) { m.broken = http.StatusInternalServerError })
 
-	resp := a.send(request{token: token, revision: stateless, body: aggList})
+	resp := a.rpc(token, aggList)
 	out := a.decode(resp)
 	if out.Error != nil {
 		t.Fatalf("status %d %+v", resp.StatusCode, out.Error)
@@ -544,14 +569,14 @@ func TestAggregateListLeavesOutAMemberThatFails(t *testing.T) {
 			t.Errorf("unexpected tool %q", name)
 		}
 	}
-	recs := a.records()
+	recs := a.work()
 	whole := recs[len(recs)-1]
 	if !strings.Contains(whole.Detail, "beta") || whole.Outcome != audit.OutcomeOK {
 		t.Errorf("list record = outcome %q detail %q", whole.Outcome, whole.Detail)
 	}
 
 	a.alpha.set(func(m *member) { m.broken = http.StatusInternalServerError })
-	resp = a.send(request{token: token, revision: stateless, body: aggList})
+	resp = a.rpc(token, aggList)
 	if out := a.decode(resp); resp.StatusCode != http.StatusBadGateway || out.Error == nil {
 		t.Errorf("with every member down: status %d %+v", resp.StatusCode, out.Error)
 	}
@@ -574,7 +599,7 @@ func TestAggregateListFollowsAMembersPages(t *testing.T) {
 		_, _ = w.Write([]byte("event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":" + string(req.ID) + ",\"result\":" + result + "}\n\n"))
 	})
 	a := newAggregateHarness(t, aggregateOptions{policy: allowAll, handlers: map[string]http.Handler{"beta": pages}})
-	resp := a.send(request{token: a.token("ide", "alice"), revision: stateless, body: aggList})
+	resp := a.rpc(a.token("ide", "alice"), aggList)
 	out := a.decode(resp)
 	if out.Error != nil {
 		t.Fatalf("status %d %+v", resp.StatusCode, out.Error)
@@ -617,12 +642,23 @@ func TestAggregateAnswersTheHandshakeAndRefusesTheRest(t *testing.T) {
 	a := newAggregateHarness(t, aggregateOptions{policy: allowAll})
 	token := a.token("ide", "alice")
 	send := func(body string) (*http.Response, rpcResponse) {
-		resp := a.send(request{token: token, revision: stateless, body: body})
+		resp := a.rpc(token, body)
 		return resp, a.decode(resp)
 	}
 
-	if _, out := send(`{"jsonrpc":"2.0","id":1,"method":"server/discover"}`); out.Error != nil || !strings.Contains(string(out.Result), `"tools"`) {
+	// A client of a revision without sessions probes with server/discover.
+	// The answer names only revisions that have them, which sends it to
+	// initialize; anything else it asks in its own revision is refused.
+	probe := a.send(request{token: token, revision: stateless, body: `{"jsonrpc":"2.0","id":1,"method":"server/discover"}`})
+	out := a.decode(probe)
+	if out.Error != nil || !strings.Contains(string(out.Result), `"tools"`) || strings.Contains(string(out.Result), stateless) ||
+		!strings.Contains(string(out.Result), "2025-11-25") {
 		t.Errorf("server/discover: %+v %s", out.Error, out.Result)
+	}
+	refused := a.send(request{token: token, revision: stateless, body: aggList})
+	out = a.decode(refused)
+	if refused.StatusCode != http.StatusBadRequest || out.Error == nil || out.Error.Code != -32022 || out.Error.Data["requested"] != stateless {
+		t.Errorf("a request in a revision without sessions: status %d %+v", refused.StatusCode, out.Error)
 	}
 	if _, out := send(`{"jsonrpc":"2.0","id":2,"method":"ping"}`); out.Error != nil {
 		t.Errorf("ping: %+v", out.Error)
@@ -635,7 +671,7 @@ func TestAggregateAnswersTheHandshakeAndRefusesTheRest(t *testing.T) {
 			t.Errorf("%s: %+v, want unknown tool", tool, out.Error)
 		}
 	}
-	resp := a.send(request{token: token, revision: stateless, body: `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`})
+	resp := a.rpc(token, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`)
 	if resp.StatusCode != http.StatusAccepted {
 		t.Errorf("notification: status %d", resp.StatusCode)
 	}

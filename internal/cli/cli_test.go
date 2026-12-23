@@ -240,3 +240,28 @@ func TestUsageErrors(t *testing.T) {
 		t.Errorf("serve with a missing config: exit %d, %q", code, stderr)
 	}
 }
+
+func TestTokenMintForTheAggregate(t *testing.T) {
+	configPath := writeFile(t, "mcpwho.yaml", devConfig+"aggregate:\n  prefix: /mcp\n")
+	code, stdout, stderr := run("token", "mint", "--config", configPath, "--agent", "ide", "--user", "alice", "--upstream", "all")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+	validator, err := auth.NewValidator(auth.Options{
+		Issuer:     "https://idp.example.com",
+		StaticKeys: []auth.StaticKey{{ID: "dev", Algorithm: "HS256", Secret: []byte("0123456789abcdef0123456789abcdef")}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := strings.TrimSpace(stdout)
+	if _, err := validator.Validate(context.Background(), token, []string{"http://127.0.0.1:18080/mcp"}); err != nil {
+		t.Errorf("token minted for the aggregate was rejected there: %v", err)
+	}
+	if _, err := validator.Validate(context.Background(), token, []string{"http://127.0.0.1:18080/mcp/demo"}); err == nil {
+		t.Error("a token minted for the aggregate was accepted for an upstream")
+	}
+	if code, _, _ := run("token", "mint", "--config", configPath, "--agent", "ide", "--user", "alice", "--upstream", "nope"); code == 0 {
+		t.Error("an unknown name was accepted")
+	}
+}

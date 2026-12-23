@@ -76,15 +76,3 @@ func TestListedTools(t *testing.T) {
 		t.Error("a tool without a name was accepted")
 	}
 }
-
-func TestEncodeNameIsReadBackByTheHeaderCheck(t *testing.T) {
-	for _, name := range []string{"echo", "get issue", "ação", " padded ", "=?base64?x?="} {
-		decoded, ok := decodeName(EncodeName(name))
-		if !ok || decoded != name {
-			t.Errorf("%q encoded as %q decodes to %q, %v", name, EncodeName(name), decoded, ok)
-		}
-	}
-	if EncodeName("echo") != "echo" {
-		t.Error("a plain name was wrapped")
-	}
-}

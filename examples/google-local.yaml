@@ -2,7 +2,7 @@
 # server of this repository. See "Try it with your Google account" in the
 # README. Needs an OAuth client of type "Web application" in a Google Cloud
 # project, with http://localhost:18080/oauth/callback as an authorized
-# redirect URI; Google accepts plain http for localhost only.
+# redirect URI; Google accepts plain http there for localhost.
 #
 #   export GOOGLE_CLIENT_ID=...  GOOGLE_CLIENT_SECRET=...
 #   export MCPWHO_ALLOWED_EMAIL=you@example.com

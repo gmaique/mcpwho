@@ -198,7 +198,7 @@ Then add `http://127.0.0.1:18080/mcp` to an MCP client as an HTTP server. That i
 
 The same trial with Google itself instead of the stand-in. Nobody has done this yet; see [what has been tested](#what-has-been-tested).
 
-1. In the [Google Cloud console](https://console.cloud.google.com/apis/credentials), create an OAuth client of type **Web application** with `http://localhost:18080/oauth/callback` as an authorized redirect URI. Google accepts plain `http` for `localhost` only. If the consent screen is in testing mode, add your address as a test user.
+1. In the [Google Cloud console](https://console.cloud.google.com/apis/credentials), create an OAuth client of type **Web application** with `http://localhost:18080/oauth/callback` as an authorized redirect URI. Google accepts plain `http` in a redirect URI for `localhost`. If the consent screen is in testing mode, add your address as a test user.
 2. Start the fake MCP server and mcpwho:
 
    ```sh
@@ -546,14 +546,17 @@ mcpwho is the server at that address. It answers `initialize`, `server/discover`
 
 Nothing changes in the rules. Policy, rate limits, the credential pool, the identity assertion and the audit record all see the upstream and the tool's own name, so `deny: ["delete_*"]` covers `grafana__delete_dashboard`, and a rule with `upstreams: [grafana]` applies at both addresses. A rule that names the aggregate itself is refused when the configuration is loaded, because it would never match.
 
-For clients on revisions that have sessions, the client's session is with mcpwho, which opens its own session on an upstream the first time the client's session needs it. That session is the proxy's, so when the upstream forgets it, or rate limits the account it was opened with while another account of the pool is free, the proxy opens a new one and sends the call again; the client does not notice.
+The aggregate speaks the revisions that have sessions (2025-03-26, 2025-06-18 and 2025-11-25) and no later one. To `server/discover` it names only those, which is how a server tells a 2026-07-28 client to fall back to `initialize`; any other request made in 2026-07-28 is refused with the specification's "unsupported protocol version" error (`-32022`). The reason is that the upstreams behind it need not speak the client's revision: with sessions, the proxy holds a session of its own with each upstream in whatever revision that upstream answers the handshake with, and the client's revision stops mattering. An upstream that speaks only 2026-07-28 and refuses `initialize` cannot be behind an aggregate.
+
+The client's session is with mcpwho, which opens its own session on an upstream the first time the client's session needs it. That session is the proxy's, so when the upstream forgets it, or rate limits the account it was opened with while another account of the pool is free, the proxy opens a new one and sends the call again; the client does not notice.
 
 What it does not do:
 
 - It aggregates tools only. `resources/*` and `prompts/*` are answered with "method not found" there; use the upstream's own address for those.
-- Requests a server sends back to the client inside a call (sampling, elicitation, in revisions before 2026-07-28) reach the client, but the client's answer cannot be routed to the upstream that asked and is dropped.
+- Requests a server sends back to the client inside a call (sampling, elicitation) reach the client, but the client's answer cannot be routed to the upstream that asked and is dropped.
 - Notifications from the client, `notifications/cancelled` included, are accepted and not passed on. A call cancelled that way keeps running upstream; closing the connection still cancels it.
 - Tool-list changes on an upstream are not announced; the client sees them the next time it lists tools.
+- The sessions the proxy opens on upstreams are never closed by it; they end when the upstream expires them.
 - Published names are longer than the tool's own by the upstream's name and the separator. A client that limits tool names to 64 characters, and prefixes them with its own name for the server, may refuse a long one.
 
 In the audit log a call that arrived this way has `via` set to the aggregate's name. A `tools/list` there produces one record for the list and one for each upstream asked, so the credential used on each is accounted for. The handshake the proxy does with an upstream to open a session is not recorded.
@@ -728,7 +731,7 @@ What it does not do, and what to know before relying on it:
 
 **Policy is about tools.** Resource reads and prompt fetches are audited but not restricted. For revisions before 2026-07-28, server-initiated requests that travel inside an SSE stream (sampling, elicitation) are relayed without being audited individually. In 2026-07-28 those asks arrive as an `input_required` result, which is audited with that outcome; what the server asked for and what the client answered are not recorded, and the retries of one call are separate records.
 
-**The aggregate address is tools only, and has not met a real server.** Resources, prompts and server-to-client requests are not aggregated; see [One address for several upstreams](#one-address-for-several-upstreams) for the list. It has been run against the fake server in this repository, with the fake's own tool names; how real servers' names, schemas and session behaviour fare behind it is not known.
+**The aggregate address is tools only and speaks the session revisions only.** Resources, prompts and server-to-client requests are not aggregated, and a client that insists on 2026-07-28 cannot use it; see [One address for several upstreams](#one-address-for-several-upstreams) for the list. Behind it there have been the fake server of this repository and two small servers built with the official Python SDK, nothing else.
 
 **State is per process: one replica.** Rate-limit buckets, session bindings, credential cooldowns and sign-ins in progress are in memory, and `login.state_file` is written by one process. Two replicas each allow the full rate, and a session bound on one is unknown to the other.
 
@@ -752,12 +755,14 @@ On 2026-12-23 the sign-in flow in `examples/login.yaml` was driven once, outside
 
 Also on 2026-12-23, the client of the official Python MCP SDK (`mcp` 2.4.0) went through sign-in at the aggregate address of `examples/login.yaml`, once, outside CI: discovery of the authorization server, client registration, the authorization request with PKCE, the token exchange, `initialize` (it negotiated 2025-11-25, so with sessions), `tools/list` and tool calls to both upstreams, with a policy denial surfacing as an error in the client. The browser part was a script making the same requests: approving the consent page and typing an address into the fake sign-in. Two addresses with different rights saw different tool lists. The audit report at the top of this file is from that run.
 
+Later that day the aggregate address was put in front of two servers built with the official Python SDK, one with `mcp` 1.30.0 and one with `mcp` 2.4.0, and called with the clients of both versions, once, outside CI. The first attempt failed for the 2.4.0 client: it chose 2026-07-28, in which the tool list the aggregate built was not a valid result and the 1.30.0 server could not be asked at all. The aggregate was then limited to the revisions with sessions. After that, both clients listed the tools of both servers, called them, received progress notifications from both, and had a call denied by policy; the 2.4.0 client probed with `server/discover` and fell back to `initialize` as intended.
+
 Not tested:
 
 - Claude Code or Claude Desktop as clients.
 - The consent page in Firefox or Safari, or over https, where the cookies take the `__Host-` prefix.
 - Sign-in against Google itself. The `login` flow is tested against a fake OpenID Connect provider in this repository; the real consent screen, a real Workspace `hd` claim and Google's token endpoint have not been in the loop.
-- The aggregate address in front of real MCP servers.
+- The aggregate address in front of MCP servers other than those two, or with a client other than the Python SDK's.
 - A real identity provider (Keycloak, Entra ID, Okta).
 - Credential rotation against a real service's rate limiting.
 - Tools that use `x-mcp-header` and `Mcp-Param-*` against a real SDK server. Forwarding of those headers is covered only by a unit test against the fake upstream.

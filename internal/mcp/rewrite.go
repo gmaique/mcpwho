@@ -1,7 +1,6 @@
 package mcp
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -117,18 +116,4 @@ func RenameTool(tool json.RawMessage, name string) (json.RawMessage, error) {
 		return nil, err
 	}
 	return json.Marshal(fields)
-}
-
-// EncodeName renders a name as an Mcp-Name header value: as it is when it is
-// printable ASCII without surrounding spaces, and in the Base64 form the
-// specification prescribes otherwise.
-func EncodeName(name string) string {
-	plain := name != "" && name[0] != ' ' && name[len(name)-1] != ' '
-	for i := 0; plain && i < len(name); i++ {
-		plain = name[i] >= 0x20 && name[i] < 0x7f
-	}
-	if plain && !(len(name) >= len(base64Prefix) && name[:len(base64Prefix)] == base64Prefix) {
-		return name
-	}
-	return base64Prefix + base64.StdEncoding.EncodeToString([]byte(name)) + base64Suffix
 }
