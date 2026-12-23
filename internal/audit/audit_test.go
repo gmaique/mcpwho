@@ -486,3 +486,46 @@ func TestPercentileNearestRank(t *testing.T) {
 		}
 	}
 }
+
+func TestReportCredentials(t *testing.T) {
+	r := NewReport(Filter{})
+	at := time.Unix(1_800_000_000, 0).UTC().Format(time.RFC3339Nano)
+	add := func(upstream, credential string, retries int) {
+		r.Add(Record{
+			Time: at, Agent: "client-1", User: "alice@example.com", Upstream: upstream, Kind: "request",
+			Method: "tools/call", Name: "query", Decision: DecisionAllow, Outcome: OutcomeOK, DurationMS: 1,
+			Credential: credential, CredentialRetries: retries,
+		})
+	}
+	add("metrics", "account-a", 0)
+	add("metrics", "account-b", 0)
+	add("metrics", "account-b", 1)
+	add("metrics", "account-b", 1)
+	// An upstream with one unnamed credential is not in the table.
+	add("grafana", "", 0)
+
+	var out bytes.Buffer
+	if err := r.Write(&out); err != nil {
+		t.Fatal(err)
+	}
+	want := `
+upstream credentials
+UPSTREAM  CREDENTIAL  CALLS  AFTER_RETRY
+metrics   account-a   1      0
+metrics   account-b   3      2
+`
+	if !strings.HasSuffix(out.String(), want) {
+		t.Errorf("report does not end with the credential table:\n%s", out.String())
+	}
+
+	// Without pooled upstreams the report keeps its old form.
+	plain := NewReport(Filter{})
+	plain.Add(Record{Time: at, Agent: "a", User: "u", Upstream: "grafana", Kind: "request", Method: "tools/list", Decision: DecisionAllow, Outcome: OutcomeOK})
+	out.Reset()
+	if err := plain.Write(&out); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "upstream credentials") {
+		t.Errorf("credential table printed without pooled upstreams:\n%s", out.String())
+	}
+}

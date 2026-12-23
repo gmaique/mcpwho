@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -60,12 +61,19 @@ type Options struct {
 	Mapping    identity.ClaimMapping
 	StaticKeys []StaticKey
 	Remote     *jwks.Remote
-	Now        func() time.Time
+	// RequiredType, when set, is the JWT "typ" header a token must carry
+	// (compared without regard to case, as RFC 7515 asks). The proxy's own
+	// tokens are "at+jwt" (RFC 9068); requiring it keeps any other JWT
+	// signed under the same issuer name from being taken for an access
+	// token.
+	RequiredType string
+	Now          func() time.Time
 }
 
 // Validator verifies bearer tokens and extracts the caller's identity.
 type Validator struct {
 	parser  *jwt.Parser
+	typ     string
 	mapping identity.ClaimMapping
 	static  []StaticKey
 	remote  *jwks.Remote
@@ -121,6 +129,7 @@ func NewValidator(opts Options) (*Validator, error) {
 	}
 	return &Validator{
 		parser:  jwt.NewParser(parserOpts...),
+		typ:     opts.RequiredType,
 		mapping: mapping,
 		static:  opts.StaticKeys,
 		remote:  opts.Remote,
@@ -133,6 +142,12 @@ func (v *Validator) Validate(ctx context.Context, token string, audiences []stri
 	claims := jwt.MapClaims{}
 	var keyErr *Error
 	_, err := v.parser.ParseWithClaims(token, claims, func(t *jwt.Token) (any, error) {
+		if v.typ != "" {
+			if typ, _ := t.Header["typ"].(string); !strings.EqualFold(typ, v.typ) {
+				keyErr = &Error{Reason: ReasonMalformed, Err: fmt.Errorf("token type is %q, want %q", typ, v.typ)}
+				return nil, keyErr
+			}
+		}
 		key, err := v.keyFor(ctx, t)
 		if err != nil {
 			errors.As(err, &keyErr)

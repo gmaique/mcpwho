@@ -30,6 +30,7 @@ type Metrics struct {
 	inFlight     *prometheus.GaugeVec
 	auditRecords prometheus.Counter
 	auditErrors  prometheus.Counter
+	credentials  *prometheus.CounterVec
 
 	agents *labelSet
 	tools  *labelSet
@@ -69,11 +70,15 @@ func New(maxAgents, maxTools int) *Metrics {
 			Name: "mcpwho_audit_write_errors_total",
 			Help: "Audit records that could not be written.",
 		}),
+		credentials: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "mcpwho_upstream_credential_requests_total",
+			Help: "Requests sent to an upstream, by the proxy credential used and how the upstream took it (ok, rate_limited, rejected).",
+		}, []string{"upstream", "credential", "result"}),
 		agents: newLabelSet(maxAgents),
 		tools:  newLabelSet(maxTools),
 	}
 	m.registry.MustRegister(
-		m.calls, m.duration, m.denials, m.authFailures, m.inFlight, m.auditRecords, m.auditErrors,
+		m.calls, m.duration, m.denials, m.authFailures, m.inFlight, m.auditRecords, m.auditErrors, m.credentials,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
@@ -114,6 +119,16 @@ func (m *Metrics) AuthFailure(reason string) {
 // InFlight adjusts the in-flight gauge for an upstream.
 func (m *Metrics) InFlight(upstream string, delta float64) {
 	m.inFlight.WithLabelValues(upstream).Add(delta)
+}
+
+// CredentialUse records one request sent to an upstream with one of the
+// proxy's credentials. Credential names come from the configuration, so the
+// label is bounded.
+func (m *Metrics) CredentialUse(upstream, credential, result string) {
+	if credential == "" {
+		credential = "default"
+	}
+	m.credentials.WithLabelValues(upstream, credential, result).Inc()
 }
 
 // AuditWritten records the result of an audit append.

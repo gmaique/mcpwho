@@ -83,9 +83,55 @@ func TestPerUserRestriction(t *testing.T) {
 	}
 }
 
+func TestRulesByGroupAndByUserAlone(t *testing.T) {
+	e, err := New(Config{
+		Groups: map[string][]string{
+			"sre":     {"alice@example.com", "bob@example.com"},
+			"support": {"*@support.example.com"},
+		},
+		Rules: []Rule{
+			{Groups: []string{"sre"}, Upstreams: []string{"metrics"}, Allow: []string{"*"}},
+			{Groups: []string{"sre", "support"}, Allow: []string{"get_*", "list_*"}},
+			{Users: []string{"carol@example.com"}, Allow: []string{"get_*"}},
+			{Groups: []string{"sre"}, Users: []string{"bob@example.com"}, Deny: []string{"silence_alert"}},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		user, upstream, tool string
+		want                 bool
+	}{
+		{"alice@example.com", "metrics", "silence_alert", true},
+		{"bob@example.com", "metrics", "silence_alert", false},
+		{"bob@example.com", "metrics", "query", true},
+		{"alice@example.com", "tickets", "delete_ticket", false},
+		{"alice@example.com", "tickets", "get_ticket", true},
+		{"dan@support.example.com", "tickets", "list_tickets", true},
+		{"dan@support.example.com", "metrics", "query", false},
+		{"carol@example.com", "tickets", "get_ticket", true},
+		{"carol@example.com", "tickets", "list_tickets", false},
+		{"eve@example.org", "tickets", "get_ticket", false},
+	}
+	for _, tc := range tests {
+		// The agent is whatever client the person signed in from; these
+		// rules do not mention it, so it must not matter.
+		for _, agent := range []string{"client-1", "client-2"} {
+			if got := e.CheckTool(agent, tc.user, tc.upstream, tc.tool).Allowed; got != tc.want {
+				t.Errorf("%s via %s: %s on %s allowed = %v, want %v", tc.user, agent, tc.tool, tc.upstream, got, tc.want)
+			}
+		}
+	}
+}
+
 func TestNewRejectsBadRules(t *testing.T) {
 	tests := map[string]Config{
-		"no agents":        {Rules: []Rule{{Allow: []string{"*"}}}},
+		"no selector":      {Rules: []Rule{{Allow: []string{"*"}}}},
+		"undefined group":  {Rules: []Rule{{Groups: []string{"sre"}, Allow: []string{"*"}}}},
+		"empty group":      {Groups: map[string][]string{"sre": nil}},
+		"unnamed group":    {Groups: map[string][]string{"": {"alice"}}},
+		"empty member":     {Groups: map[string][]string{"sre": {""}}},
 		"no allow or deny": {Rules: []Rule{{Agents: []string{"a"}}}},
 		"empty pattern":    {Rules: []Rule{{Agents: []string{"a"}, Allow: []string{""}}}},
 		"zero rate":        {PerAgent: &Limit{Rate: 0}},

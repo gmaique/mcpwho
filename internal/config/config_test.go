@@ -219,8 +219,10 @@ func TestShippedConfigurations(t *testing.T) {
 		"DEMO_UPSTREAM_TOKEN": "x",
 		"GITHUB_MCP_TOKEN":    "x",
 		"TICKETS_API_KEY":     "x",
+		"GOOGLE_CLIENT_ID":    "id", "GOOGLE_CLIENT_SECRET": "secret", "GRAFANA_MCP_TOKEN": "x",
+		"METRICS_KEY_A": "a", "METRICS_KEY_B": "b", "METRICS_KEY_C": "c",
 	})
-	for _, path := range []string{"../../examples/mcpwho.yaml", "../../mcpwho.example.yaml"} {
+	for _, path := range []string{"../../examples/mcpwho.yaml", "../../mcpwho.example.yaml", "../../examples/team.yaml"} {
 		t.Run(path, func(t *testing.T) {
 			data, err := os.ReadFile(path)
 			if err != nil {
@@ -258,5 +260,126 @@ func TestReferenceConfigurationValues(t *testing.T) {
 	}
 	if cfg.Auth.Leeway != 30*time.Second || cfg.AdminListen != "127.0.0.1:9090" {
 		t.Errorf("leeway = %v, admin = %q", cfg.Auth.Leeway, cfg.AdminListen)
+	}
+}
+
+const pooled = `
+public_url: https://mcp.example.com
+auth:
+  issuer: https://idp.example.com
+  jwks_url: https://idp.example.com/jwks.json
+upstreams:
+  - name: metrics
+    prefix: /mcp/metrics
+    url: https://upstream.example.com/mcp
+    headers:
+      X-Team: platform
+    credentials:
+      - name: a
+        bearer_token: ${KEY_A}
+      - name: b
+        headers:
+          X-Api-Key: ${KEY_B}
+`
+
+func TestCredentialPool(t *testing.T) {
+	cfg, err := Parse([]byte(pooled), env(map[string]string{"KEY_A": "ka", "KEY_B": "kb"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := cfg.Upstreams[0]
+	if len(u.Credentials) != 2 || u.Credentials[0].BearerToken != "ka" || u.Credentials[1].Headers["X-Api-Key"] != "kb" {
+		t.Errorf("credentials = %+v", u.Credentials)
+	}
+	if u.CredentialCooldown != time.Minute {
+		t.Errorf("credential_cooldown defaults to %v, want 1m", u.CredentialCooldown)
+	}
+
+	bad := map[string]string{
+		"with bearer_token":  strings.Replace(pooled, "    headers:\n      X-Team: platform\n", "    bearer_token: x\n", 1),
+		"duplicate name":     strings.Replace(pooled, "name: b", "name: a", 1),
+		"name with a space":  strings.Replace(pooled, "name: b", "name: \"b c\"", 1),
+		"empty credential":   pooled + "      - name: c\n",
+		"two authorizations": pooled + "      - name: c\n        bearer_token: x\n        headers:\n          authorization: Basic y\n",
+		"identity header":    pooled + "      - name: c\n        headers:\n          X-Mcpwho-Identity: y\n",
+		"negative cooldown":  pooled + "    credential_cooldown: -1s\n",
+	}
+	for name, doc := range bad {
+		if doc == pooled {
+			t.Fatalf("%s: the replacement did not apply", name)
+		}
+		if _, err := Parse([]byte(doc), env(map[string]string{"KEY_A": "ka", "KEY_B": "kb"})); err == nil || !strings.Contains(err.Error(), "upstreams[0]") {
+			t.Errorf("%s: err = %v, want one naming upstreams[0]", name, err)
+		}
+	}
+}
+
+const withLogin = `
+public_url: https://mcp.example.com
+login:
+  client_id: ${GID}
+  client_secret: ${GSECRET}
+  allowed_domains: [Example.com]
+  allowed_emails: [Dana@Example.org]
+upstreams:
+  - name: metrics
+    prefix: /mcp/metrics
+    url: https://upstream.example.com/mcp
+`
+
+func TestLogin(t *testing.T) {
+	values := env(map[string]string{"GID": "id", "GSECRET": "secret"})
+	cfg, err := Parse([]byte(withLogin), values)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := cfg.Login
+	checks := map[string]bool{
+		"provider":           l.Provider == "google",
+		"secrets expanded":   l.ClientID == "id" && l.ClientSecret == "secret",
+		"lists lower-cased":  l.AllowedDomains[0] == "example.com" && l.AllowedEmails[0] == "dana@example.org",
+		"lifetimes":          l.AccessTokenTTL == time.Hour && l.RefreshTokenTTL == 7*24*time.Hour,
+		"issuer is itself":   cfg.Auth.Issuer == "https://mcp.example.com",
+		"one auth server":    len(cfg.Auth.AuthorizationServers) == 1 && cfg.Auth.AuthorizationServers[0] == "https://mcp.example.com",
+		"agent is client_id": strings.Join(cfg.Auth.Claims.Agent, ",") == "client_id",
+	}
+	for name, ok := range checks {
+		if !ok {
+			t.Errorf("%s: unexpected value in %+v / %+v", name, l, cfg.Auth)
+		}
+	}
+
+	bad := map[string]struct{ doc, want string }{
+		"nobody admitted": {strings.Replace(strings.Replace(withLogin, "  allowed_domains: [Example.com]\n", "", 1), "  allowed_emails: [Dana@Example.org]\n", "", 1), "any Google account"},
+		"no secret":       {strings.Replace(withLogin, "  client_secret: ${GSECRET}\n", "", 1), "client_secret"},
+		"other provider":  {strings.Replace(withLogin, "login:\n", "login:\n  provider: okta\n", 1), "login.provider"},
+		"domain is email": {strings.Replace(withLogin, "[Example.com]", "[\"@example.com\"]", 1), "allowed_domains[0]"},
+		"email is glob":   {strings.Replace(withLogin, "[Dana@Example.org]", "[\"*@example.org\"]", 1), "allowed_emails[0]"},
+		"second issuer":   {withLogin + "auth:\n  issuer: https://idp.example.com\n", "auth.issuer"},
+		"foreign keys":    {withLogin + "auth:\n  jwks_url: https://idp.example.com/jwks.json\n", "jwks_url and static_keys"},
+		"user claim":      {withLogin + "auth:\n  claims:\n    user: email\n", "auth.claims.user"},
+		"reserved prefix": {strings.Replace(withLogin, "/mcp/metrics", "/oauth/x", 1), "reserved"},
+	}
+	for name, tc := range bad {
+		if tc.doc == withLogin {
+			t.Fatalf("%s: the replacement did not apply", name)
+		}
+		if _, err := Parse([]byte(tc.doc), values); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want one containing %q", name, err, tc.want)
+		}
+	}
+}
+
+func TestPolicyGroupsAreRead(t *testing.T) {
+	doc := minimal + "policy:\n  groups:\n    sre: [alice@example.com]\n  rules:\n    - groups: [sre]\n      allow: [\"*\"]\n"
+	cfg, err := Parse([]byte(doc), env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Policy.Groups["sre"]; len(got) != 1 || got[0] != "alice@example.com" {
+		t.Errorf("groups = %v", cfg.Policy.Groups)
+	}
+	if got := cfg.Policy.Rules[0].Groups; len(got) != 1 || got[0] != "sre" {
+		t.Errorf("rule groups = %v", got)
 	}
 }

@@ -55,33 +55,11 @@ var hopByHopHeaders = []string{
 }
 
 func (p *Proxy) forward(c *call, r *http.Request, body []byte) {
-	upstreamReq, err := p.upstreamRequest(c, r, body)
-	if err != nil {
-		p.log.Error("building upstream request failed", "request_id", c.rec.RequestID, "error", err.Error())
-		p.upstreamFailed(c, "could not build the upstream request")
-		return
-	}
-
-	resp, err := c.route.Client.Do(upstreamReq)
-	if err != nil {
-		if r.Context().Err() != nil {
-			c.rec.Outcome = audit.OutcomeCancelled
-			return
-		}
-		p.log.Warn("upstream request failed", "request_id", c.rec.RequestID, "upstream", c.route.Name, "error", err.Error())
-		p.upstreamFailed(c, "upstream request failed")
+	resp := p.send(c, r, body)
+	if resp == nil {
 		return
 	}
 	defer resp.Body.Close()
-
-	// A 401 or 403 from the upstream is about the proxy's credential, not
-	// the caller's token. Relaying it would start the client's OAuth flow
-	// against a problem the client cannot fix.
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		p.log.Warn("upstream rejected the proxy credential", "request_id", c.rec.RequestID, "upstream", c.route.Name, "status", resp.StatusCode)
-		p.upstreamFailed(c, "upstream answered "+strconv.Itoa(resp.StatusCode)+" to the proxy credential")
-		return
-	}
 
 	p.bindSession(c, resp)
 
@@ -105,10 +83,103 @@ func (p *Proxy) forward(c *call, r *http.Request, body []byte) {
 	}
 }
 
+// send delivers the call to the upstream and returns the response to relay,
+// or nil when the call was already answered or abandoned.
+//
+// With a pool of credentials it is also where rotation happens. A 429, 401
+// or 403 sets the credential aside and the call goes out again with the next
+// one. That is safe for these three statuses only: each says the upstream
+// refused the request before acting on it, the body is held in memory, and
+// nothing has been relayed to the client yet. A timeout or a 5xx is never
+// retried, because the tool may have run.
+func (p *Proxy) send(c *call, r *http.Request, body []byte) *http.Response {
+	pool := c.route.pool
+	tried := map[int]bool{}
+	for {
+		index, ok := p.credentialFor(c, tried)
+		if !ok {
+			// Unreachable: the loop only continues after confirming that
+			// another credential is available.
+			p.upstreamFailed(c, "no upstream credential available")
+			return nil
+		}
+		tried[index] = true
+		cred := pool.creds[index]
+		c.rec.Credential = cred.Name
+		c.rec.CredentialRetries = len(tried) - 1
+
+		upstreamReq, err := p.upstreamRequest(c, r, body, cred)
+		if err != nil {
+			p.log.Error("building upstream request failed", "request_id", c.rec.RequestID, "error", err.Error())
+			p.upstreamFailed(c, "could not build the upstream request")
+			return nil
+		}
+		resp, err := c.route.Client.Do(upstreamReq)
+		if err != nil {
+			if r.Context().Err() != nil {
+				c.rec.Outcome = audit.OutcomeCancelled
+				return nil
+			}
+			p.log.Warn("upstream request failed", "request_id", c.rec.RequestID, "upstream", c.route.Name, "error", err.Error())
+			p.upstreamFailed(c, "upstream request failed")
+			return nil
+		}
+
+		limited := resp.StatusCode == http.StatusTooManyRequests
+		rejected := resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden
+		if !limited && !rejected {
+			p.opts.Metrics.CredentialUse(c.route.Name, cred.Name, CredentialOK)
+			return resp
+		}
+
+		result := CredentialRateLimited
+		if rejected {
+			result = CredentialRejected
+		}
+		p.opts.Metrics.CredentialUse(c.route.Name, cred.Name, result)
+		pool.setAside(index, retryAfter(resp.Header, p.now()))
+		p.log.Warn("upstream refused the proxy credential", "request_id", c.rec.RequestID, "upstream", c.route.Name,
+			"credential", cred.Name, "status", resp.StatusCode)
+
+		if !c.isPinned {
+			if _, another := pool.pick(tried); another {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+				resp.Body.Close()
+				continue
+			}
+		}
+		if rejected {
+			// A 401 or 403 from the upstream is about the proxy's credential,
+			// not the caller's token. Relaying it would start the client's
+			// OAuth flow against a problem the client cannot fix.
+			resp.Body.Close()
+			p.upstreamFailed(c, "upstream answered "+strconv.Itoa(resp.StatusCode)+" to the proxy credential")
+			return nil
+		}
+		// Every credential is rate limited: the client gets the upstream's
+		// own 429, Retry-After included.
+		return resp
+	}
+}
+
+// credentialFor chooses the credential for the next attempt of a call.
+func (p *Proxy) credentialFor(c *call, tried map[int]bool) (int, bool) {
+	if c.isPinned {
+		if len(tried) > 0 {
+			return 0, false
+		}
+		if index, ok := c.route.pool.index(c.pinned); ok {
+			return index, true
+		}
+		return 0, true
+	}
+	return c.route.pool.pick(tried)
+}
+
 // upstreamRequest builds the request the upstream sees. The body is the
 // client's, byte for byte. The URL is the configured one: the client's query
 // string is not forwarded.
-func (p *Proxy) upstreamRequest(c *call, r *http.Request, body []byte) (*http.Request, error) {
+func (p *Proxy) upstreamRequest(c *call, r *http.Request, body []byte, cred Credential) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, c.route.Target.String(), bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -129,6 +200,9 @@ func (p *Proxy) upstreamRequest(c *call, r *http.Request, body []byte) (*http.Re
 		}
 	}
 	for name, values := range c.route.Headers {
+		req.Header[name] = values
+	}
+	for name, values := range cred.Headers {
 		req.Header[name] = values
 	}
 	if p.opts.Signer != nil {
@@ -176,7 +250,9 @@ func (p *Proxy) bindSession(c *call, resp *http.Response) {
 		return
 	}
 	c.rec.SessionSHA256 = hashSessionID(sessionID)
-	existing, created := p.opts.Sessions.Bind(c.route.Name, sessionID, session.Binding{Principal: c.id.Key(), Client: c.msg.Client})
+	existing, created := p.opts.Sessions.Bind(c.route.Name, sessionID, session.Binding{
+		Principal: c.id.Key(), Client: c.msg.Client, Credential: c.rec.Credential,
+	})
 	if !created && existing.Principal != c.id.Key() {
 		p.log.Warn("upstream reissued a session id that is bound to another identity", "request_id", c.rec.RequestID, "upstream", c.route.Name)
 	}

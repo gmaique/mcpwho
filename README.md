@@ -1,23 +1,33 @@
 # mcpwho
 
-An identity-attributing reverse proxy for [Model Context Protocol](https://modelcontextprotocol.io) servers over Streamable HTTP.
+A small gateway for [Model Context Protocol](https://modelcontextprotocol.io) servers over Streamable HTTP: one address for a team's MCP servers, sign-in with Google, rules for who may call what, and a record of who did.
 
 When an agent calls a tool on an MCP server, the server's logs usually say that *a request arrived*. They rarely say which agent sent it, which person that agent was acting for, or whether that pairing was allowed to call that tool. The MCP specification requires OAuth for HTTP transports, but it defines no audit trail, no per-call agent or user identity, and no rate limiting; each server is left to work that out. mcpwho sits in front of one or more MCP servers, authenticates every call, and writes down an answer to "who called what" that can be checked afterwards.
 
-General MCP gateways already exist: agentgateway (a Linux Foundation project), IBM ContextForge, ToolHive, Teleport and Pomerium. They already cover caller authentication and per-tool policy, and agentgateway also does token exchange to the upstream. If you need a gateway in production, use one of those. mcpwho is a small reference implementation of one narrower thing: an audit record that carries the authorization decision and keeps the agent and the end user as separate authenticated fields, in a hash-chained log. It is not being developed as a product. It holds a single static credential per upstream, so it cannot front an upstream that needs each user's own token.
+MCP gateways are a crowded field: agentgateway (a Linux Foundation project), IBM ContextForge, ToolHive, Teleport and Pomerium are general ones, and products such as mcpgate ship dozens of built-in integrations with an admin interface. mcpwho is none of that. It is one Go binary and one YAML file, with no database, no interface and no integrations of its own: it stands in front of MCP servers that already exist. What it does, for a team that wants to share a few of them:
+
+- people sign in with their Google account, restricted to your domain or to a list of addresses;
+- each MCP server and its credentials are registered once, in the configuration, and nobody else handles the secrets;
+- rules say which people and groups may call which tools on which server;
+- an upstream can have several credentials, used in turn, so that one account's rate limit is not the team's;
+- every call is recorded with the person, the client they used, the decision and the outcome, in a hash-chained log.
+
+It holds the credentials itself, so it cannot front an upstream that needs each user's own token. It is maintained by one person and has not run in production anywhere; [Related projects](#related-projects) says when to pick something else.
 
 For each call it records the authenticated agent (the OAuth client), the end user (the token subject), the delegation chain if there is one, the method and tool, the argument keys and a hash of the arguments, the policy decision, and the outcome. Records go to an append-only JSONL file in which each line commits to the previous one.
 
-Status: a first version. CI runs it only against a fake MCP server that lives in this repository. On 2026-12-22 it was also exercised by hand, outside CI, in front of servers built with the official Python MCP SDK and driven by that SDK's own clients; [what was and was not tested](#what-has-been-tested) is listed below. See [Limitations](#threat-model-and-limitations) before relying on it.
+Status: a first version. Sign-in, groups and credential pools were added on 2026-12-23 and have been run only against a fake identity provider and a fake MCP server; no person has signed in through Google with it yet. CI runs everything only against fakes that live in this repository. On 2026-12-22 it was also exercised by hand, outside CI, in front of servers built with the official Python MCP SDK and driven by that SDK's own clients; [what was and was not tested](#what-has-been-tested) is listed below. See [Limitations](#threat-model-and-limitations) before relying on it.
 
 ## What it does
 
-- Validates JWT bearer tokens as an OAuth 2.1 resource server: signature (RS256/ES256 from a JWKS URL, with refresh when a new key id appears), issuer, audience, expiry. Serves RFC 9728 protected resource metadata and answers 401/403 with the `WWW-Authenticate` header MCP clients use for discovery.
+- With `login` configured, is its own OAuth 2.1 authorization server for MCP clients and sends people to Google to sign in. See [Sign-in with Google](#sign-in-with-google).
+- Otherwise validates JWT bearer tokens from your identity provider as an OAuth 2.1 resource server: signature (RS256/ES256 from a JWKS URL, with refresh when a new key id appears), issuer, audience, expiry. Serves RFC 9728 protected resource metadata and answers 401/403 with the `WWW-Authenticate` header MCP clients use for discovery.
 - Derives **agent** from `client_id` (or `azp`), **user** from `sub`, and the **delegation chain** from the RFC 8693 `act` claim. The claim names are configurable.
 - Never forwards the client's token. The upstream receives the proxy's own credential, plus a short-lived ES256-signed JWT (`X-Mcpwho-Identity`) stating who the call is for, which the upstream can verify against the proxy's JWKS.
 - Refuses, with 403 and before authentication, any request whose `Origin` header is not in `allowed_origins`. The list is empty by default, so by default every request that carries an `Origin` header is refused; requests without one (anything that is not a browser) are not affected.
 - Parses each JSON-RPC message and, for revision 2026-07-28, enforces that the `Mcp-Method`, `Mcp-Name` and `MCP-Protocol-Version` headers match the body (HTTP 400, JSON-RPC error `-32020` otherwise).
-- Applies per-agent tool allow/deny rules and token-bucket rate limits keyed by agent, by user, and by agent and tool. Hides tools an agent may not call from `tools/list` responses.
+- Applies tool allow/deny rules by agent, by user and by group of users, and token-bucket rate limits keyed by agent, by user, and by agent and tool. Hides tools a caller may not call from `tools/list` responses.
+- Holds the upstream credentials itself, so they are registered once and nobody on the team sees them. An upstream can have a pool of them: calls take them in turn, one that the upstream answers 429 to is set aside until its `Retry-After` passes, and the audit record names the one used.
 - Relays JSON and SSE responses. SSE is forwarded chunk by chunk with a flush after each. Nothing is held back, with one exception: a `tools/list` stream that policy has to filter is forwarded event by event.
 - Writes one hash-chained audit record per call. `mcpwho audit verify` checks the chain, `mcpwho audit report` aggregates it.
 - Exposes Prometheus metrics. The user is never a metric label.
@@ -75,6 +85,51 @@ docker run --rm -p 8080:8080 -v "$PWD/mcpwho.yaml:/etc/mcpwho/mcpwho.yaml:ro" mc
 ```
 
 The container runs as a non-root user, so `audit.path` must point at a volume that user can write.
+
+## Sign-in with Google
+
+Without `login`, mcpwho expects tokens from an identity provider you already run. With it, mcpwho issues the tokens itself and uses Google only to learn who the person is. Google cannot be the issuer directly: it has no client registration that MCP clients can use, and its tokens are issued for your Google client, not for an MCP server.
+
+```yaml
+public_url: https://mcp.example.com
+login:
+  provider: google
+  client_id: ${GOOGLE_CLIENT_ID}
+  client_secret: ${GOOGLE_CLIENT_SECRET}
+  allowed_domains: [example.com]          # every account of this Google Workspace organization
+  allowed_emails: [contractor@example.org] # and these single accounts
+  signing_key_file: /var/lib/mcpwho/token-key.pem
+  state_file: /var/lib/mcpwho/login.json
+```
+
+A complete file is in [`examples/team.yaml`](examples/team.yaml). To set it up:
+
+1. In the Google Cloud console, create an OAuth client of type **Web application** and add `<public_url>/oauth/callback` as an authorized redirect URI. For a Workspace organization, make the app **Internal**.
+2. Create the token key: `openssl ecparam -name prime256v1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt -out token-key.pem`.
+3. Start mcpwho behind TLS at `public_url`.
+4. Each person adds an upstream to their client by its address, for example `claude mcp add --transport http metrics https://mcp.example.com/mcp/metrics`. The client finds the authorization server on its own, and the person lands on a page of mcpwho that names the client asking for access, then on the Google sign-in.
+
+What happens, and what is checked:
+
+- The client registers itself (RFC 7591 dynamic registration, or a Client ID Metadata Document) and starts an authorization-code flow with PKCE (`S256` only) for one upstream's resource URL.
+- mcpwho shows a consent page before anything goes to Google. All clients reach Google under your one Google client, so without this page a link crafted by someone else could ride on a consent the person gave earlier; the page names the client, which is self-declared, and where the code will be sent.
+- After Google, mcpwho verifies the ID token (signature, issuer, audience, expiry, nonce) and requires `email_verified`. A person is admitted when the address is in `allowed_emails`, or when the token's `hd` claim is in `allowed_domains`. The domain is never read from the address itself.
+- It then issues its own access token: an ES256 JWT of type `at+jwt`, valid for `access_token_ttl`, whose audience is that one upstream, whose `sub` is the e-mail address and whose `client_id` is the client. In policy and in the audit log the **user** is the e-mail address and the **agent** is the client's id, which is a random string for registered clients; write rules by `users` and `groups`.
+- Refresh tokens are rotated on every use, and reusing an old one revokes the whole chain. The allow lists are checked again at each refresh, so removing someone takes effect within `access_token_ttl`. A sign-in lasts at most `refresh_token_ttl`.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `login.provider` | `google` | The only one. |
+| `login.client_id`, `login.client_secret` | required | The Google OAuth client. `${NAME}` is read from the environment. |
+| `login.allowed_domains` | none | Google Workspace domains admitted, matched against the ID token's `hd` claim. |
+| `login.allowed_emails` | none | Single addresses admitted. One of the two lists is required. |
+| `login.signing_key_file` | unset | PEM EC P-256 private key that signs access tokens. If unset, a key is generated at startup and every token dies with the process. |
+| `login.state_file` | unset | JSON file with registered clients and refresh-token hashes. If unset they are kept in memory and everyone signs in again after a restart. |
+| `login.access_token_ttl` | `1h` | Lifetime of an access token. |
+| `login.refresh_token_ttl` | `168h` | Longest a sign-in lasts before Google is asked again. |
+| `login.endpoints` | Google's | `authorization_url`, `token_url`, `jwks_url`, `issuers`. For tests. |
+
+With `login`, leave `auth.issuer`, `auth.jwks_url`, `auth.static_keys` and `auth.authorization_servers` out: the proxy accepts only its own tokens. `auth.required_scopes` and `auth.scopes_supported` still apply. The paths under `/oauth/` and `/.well-known/oauth-authorization-server` are taken.
 
 ## Demo output
 
@@ -294,7 +349,8 @@ Duplicate object keys, and member names that differ from the expected ones only 
 | `admin_listen` | unset | Separate address for `/metrics` and `/healthz`. If unset they are served on `listen`. |
 | `public_url` | required | Origin clients use (no path). Resource identifiers derive from it. |
 | `allowed_origins` | none | Web origins (`scheme://host[:port]`) accepted in the `Origin` header of requests to MCP endpoints. Scheme and host are compared without regard to case; no wildcards. A request whose `Origin` is not listed gets 403. With the default empty list, every request carrying an `Origin` header is refused. Requests without the header are unaffected. |
-| `auth.issuer` | required | The only accepted `iss`. |
+| `login.*` | unset | The built-in authorization server; see [Sign-in with Google](#sign-in-with-google). |
+| `auth.issuer` | required without `login` | The only accepted `iss`. |
 | `auth.jwks_url` | | JWKS of the issuer. RS256 and ES256 (P-256) keys are used. |
 | `auth.jwks_cache_ttl` | `10m` | How long fetched keys are used before refetching. |
 | `auth.jwks_min_refresh_interval` | `30s` | Minimum time between fetches triggered by an unknown key id. |
@@ -315,13 +371,16 @@ Duplicate object keys, and member names that differ from the expected ones only 
 | `upstreams[].prefix` | required | Path the upstream is published at, e.g. `/mcp/github`. Exact match; nothing below it is routed. |
 | `upstreams[].url` | required | The upstream MCP endpoint. |
 | `upstreams[].bearer_token` | | The proxy's credential for the upstream. |
-| `upstreams[].headers` | | Other static headers for the upstream. |
+| `upstreams[].headers` | | Other static headers for the upstream, sent whichever credential is used. |
+| `upstreams[].credentials[]` | | A pool of credentials instead of `bearer_token`: each has a `name` (letters, digits, `.`, `-`, `_`) and a `bearer_token` or `headers`. See [Credential pools](#credential-pools). |
+| `upstreams[].credential_cooldown` | `1m` | How long a credential is set aside after a 429, 401 or 403 that carries no `Retry-After`. |
 | `upstreams[].response_header_timeout` | `2m` | Time allowed for the upstream to start responding. |
 | `audit.path` | `mcpwho-audit.jsonl` | The audit log. |
 | `audit.log_argument_values` | `false` | Also store raw tool arguments. |
 | `audit.sync` | `false` | `fsync` after every record. |
 | `policy.default` | `allow` | Decision for tool calls no rule mentions: `allow` or `deny`. |
-| `policy.rules[]` | none | `agents` (required), `users`, `upstreams`, `allow`, `deny`: lists of globs. |
+| `policy.groups` | none | Group name to list of user globs. |
+| `policy.rules[]` | none | `agents`, `users`, `groups`, `upstreams`, `allow`, `deny`. All are lists of globs except `groups`, which lists group names. A rule needs at least one of `agents`, `users` and `groups`. |
 | `policy.rate_limits.per_agent` | none | `{rate, per, burst}`; counts every message of an agent. |
 | `policy.rate_limits.per_user` | none | Counts every message for a user, across agents. |
 | `policy.rate_limits.per_agent_tool` | none | Counts `tools/call` per agent, upstream and tool. |
@@ -353,13 +412,57 @@ policy:
       allow: ["*"]
 ```
 
-A rule applies to a call when the agent matches one of `agents` and, if the rule lists them, the user matches `users` and the upstream matches `upstreams`. Among the rules that apply, a matching `deny` wins over any `allow`; a tool no applicable rule mentions gets `policy.default`. In globs, `*` matches any run of characters, including `/` and `.`, and `?` matches one.
+A rule applies to a call when every selector it lists matches: the agent matches one of `agents`, the user matches one of `users`, the user belongs to one of `groups`, and the upstream matches one of `upstreams`. A selector the rule leaves out matches everything, but a rule has to name at least one of `agents`, `users` and `groups`; write `agents: ["*"]` for a rule about everyone. Among the rules that apply, a matching `deny` wins over any `allow`; a tool no applicable rule mentions gets `policy.default`. In globs, `*` matches any run of characters, including `/` and `.`, and `?` matches one.
+
+Groups are defined in the same section, because the proxy has no other source of membership: it does not ask the identity provider for it.
+
+```yaml
+policy:
+  default: deny
+  groups:
+    sre: [alice@example.com, bob@example.com]
+    staff: ["*@example.com"]
+  rules:
+    - groups: [sre]
+      allow: ["*"]
+    - groups: [staff]
+      allow: ["get_*", "list_*", "search_*"]
+    - agents: ["*"]
+      deny: ["delete_*"]
+```
+
+There is no built-in notion of "read" and "write" tools. MCP servers can mark a tool with `readOnlyHint`, but the specification says annotations are hints to be treated as untrusted unless the server itself is trusted, so mcpwho does not decide on it. Reading versus acting is expressed with tool-name patterns, as above, and it is as good as the upstream's naming.
 
 Policy governs `tools/call` and filters `tools/list`. Other methods (`resources/read`, `prompts/get`, and the rest) are forwarded and audited but not subject to rules; rate limits `per_agent` and `per_user` apply to everything.
 
 When any rule exists or the default is `deny`, `tools/list` responses are rewritten to drop tools the caller could not call, in JSON responses and in SSE responses alike. If such a response cannot be read (too large, compressed, not JSON), it is not shown: for a JSON response the client gets a 502; for an SSE response, whose status line has already been sent, the stream is closed without the list. A filtered response is re-serialized, so member order may differ from what the upstream sent; an unfiltered one is forwarded untouched.
 
 Rate limits are token buckets: `{rate: 60, per: 1m, burst: 10}` refills one token per second and holds at most ten.
+
+### Credential pools
+
+```yaml
+upstreams:
+  - name: metrics
+    prefix: /mcp/metrics
+    url: https://metrics-mcp.internal.example.com/mcp
+    credential_cooldown: 1m
+    credentials:
+      - name: account-a
+        headers: {X-Api-Key: "${METRICS_KEY_A}"}
+      - name: account-b
+        headers: {X-Api-Key: "${METRICS_KEY_B}"}
+```
+
+Calls take the credentials in turn. When the upstream answers 429, 401 or 403 to one, that credential is set aside, for the time in `Retry-After` if the response has one (capped at one hour) and for `credential_cooldown` otherwise, and the same call goes out again with the next. Only those three statuses are retried: each means the upstream refused the request before acting on it. A timeout or a 5xx is never retried, because the tool may have run.
+
+When every credential is set aside, a call still tries the one that comes back soonest, once. If that is refused too, the client gets the upstream's own 429 with its `Retry-After`; a 401 or 403 becomes a 502, as with a single credential.
+
+For clients on revisions that have sessions (before 2026-07-28), the credential is chosen at `initialize` and every later request of that session uses the same one, because an upstream session belongs to the account that opened it. Such a request is not moved to another credential when its own is rate limited; it gets the 429.
+
+The audit record has `credential` (the name, never the secret) and `credential_retries` (how many credentials were refused before it). `mcpwho audit report` adds a table of calls per credential, and `mcpwho_upstream_credential_requests_total{upstream,credential,result}` counts `ok`, `rate_limited` and `rejected`.
+
+Two things to know before using it. Rotation only helps when the upstream limits per credential: many services limit per organization, and there several keys of one organization share one budget. And a pool is for accounts you are entitled to use this way; spreading load over accounts to get around a provider's limits can be against its terms, which is yours to check.
 
 ## Audit log
 
@@ -371,6 +474,7 @@ One JSON object per line, one line per authenticated message. Requests that fail
 | `time` | When the call finished, UTC, RFC 3339 with nanoseconds. |
 | `request_id` | Random id, also returned in `X-Mcpwho-Request-Id` and as `jti` of the identity assertion. |
 | `upstream` | Name of the upstream. |
+| `credential`, `credential_retries` | For an upstream with a credential pool: the name of the credential the call went out with, and how many others the upstream refused first. Absent otherwise. |
 | `protocol_version` | Value of `MCP-Protocol-Version`, if sent. |
 | `kind` | `request`, `notification`, or `response` (a client answering a server-initiated request). |
 | `method` | JSON-RPC method. |
@@ -425,6 +529,7 @@ Served at `/metrics` (on `admin_listen` if set), along with Go runtime and proce
 | `mcpwho_denials_total` | `upstream`, `reason` |
 | `mcpwho_auth_failures_total` | `reason` |
 | `mcpwho_in_flight_requests` | `upstream` |
+| `mcpwho_upstream_credential_requests_total` | `upstream`, `credential`, `result` (`ok`, `rate_limited`, `rejected`) |
 | `mcpwho_audit_records_total`, `mcpwho_audit_write_errors_total` | |
 
 `outcome` takes the same values as the audit record's `outcome`, `input_required` included. `mcpwho_auth_failures_total` counts requests refused before an identity was established: its `reason` is the token problem (`missing_token`, `invalid_token` and so on) or `origin_not_allowed`.
@@ -483,7 +588,13 @@ What it does not do, and what to know before relying on it:
 
 **The record is written after the call.** If the process is killed between forwarding a call and appending its record, the call happened and the log does not show it. When an append fails, the proxy refuses further calls with 503 until an append succeeds, but the call whose record failed was already served. There is no write-ahead intent record.
 
-**One static credential per upstream.** Every call to an upstream is made with the same configured `bearer_token` or `headers`, whoever the caller is. There is no RFC 8693 token exchange and no per-user credential. An upstream that needs each user's own token (to act as that user against a third-party API, for example) cannot be put behind mcpwho. The upstream learns who the call is for only from `X-Mcpwho-Identity`, and only if it verifies it.
+**Shared credentials, not per-user ones.** Every call to an upstream is made with one of the credentials in the configuration, whoever the caller is. There is no RFC 8693 token exchange and no per-user credential. An upstream that needs each user's own token (to act as that user against a third-party API, for example) cannot be put behind mcpwho. The upstream learns who the call is for only from `X-Mcpwho-Identity`, and only if it verifies it.
+
+**Sign-in knows what Google said at sign-in.** With `login`, a person removed from the allow lists is out at the next refresh. A person whose Google account was suspended, or who left the organization while still listed by domain, keeps access until the refresh chain ends (`refresh_token_ttl`), because mcpwho does not go back to Google in between. There is no sign-out and no way to revoke one person's tokens short of editing the lists and waiting out `access_token_ttl`, or replacing the signing key, which signs everyone out. The e-mail address is the identity, as it is in the rules; Google advises keying on its `sub` instead, since an address can be reassigned, and that value is recorded in the token as `google_sub` but not used.
+
+**Sign-in has rough edges.** A client that repeats a refresh after losing the response presents a token that was already used, which is indistinguishable from theft: the chain is revoked and the person signs in again. Two sign-ins started at once in the same browser share one cookie, and the earlier one fails. A refused account sees which address was refused but gets no link to try another. The state file holds e-mail addresses and refresh-token hashes unencrypted, readable only by the process owner.
+
+**Anyone can register a client.** Dynamic registration is open, as MCP clients expect, and bounded only by a cap on stored clients. A registered client gets nothing by itself: a person still has to approve it on the consent page and sign in. The client name on that page is whatever the client declared.
 
 **Identity is only as good as the tokens.** mcpwho does not check revocation, does not call an introspection endpoint, and does not support sender-constrained tokens (DPoP, mTLS). A stolen token works until it expires. With `static_keys` and HS256, anyone holding the secret can mint a token for any agent and user; that mode is for development.
 
@@ -497,7 +608,7 @@ What it does not do, and what to know before relying on it:
 
 **Policy is about tools.** Resource reads and prompt fetches are audited but not restricted. For revisions before 2026-07-28, server-initiated requests that travel inside an SSE stream (sampling, elicitation) are relayed without being audited individually. In 2026-07-28 those asks arrive as an `input_required` result, which is audited with that outcome; what the server asked for and what the client answered are not recorded, and the retries of one call are separate records.
 
-**State is per process: one replica.** Rate-limit buckets and session bindings are in memory. Two replicas each allow the full rate, and a session bound on one is unknown to the other.
+**State is per process: one replica.** Rate-limit buckets, session bindings, credential cooldowns and sign-ins in progress are in memory, and `login.state_file` is written by one process. Two replicas each allow the full rate, and a session bound on one is unknown to the other.
 
 **Header comparison.** `Mcp-Param-*` headers are forwarded without being compared with the body; that check is left to the upstream, which has the tool schemas. `MCP-Protocol-Version` is compared with the body only when the body carries the `_meta` key. `Mcp-Name` is compared with the body value after trimming whitespace. A value in the specification's Base64 form (`=?base64?...?=`, used for names that are not plain ASCII) is decoded first; anything else is compared as sent, with no Unicode normalization.
 
@@ -518,16 +629,21 @@ On 2026-12-22 mcpwho was exercised manually, outside CI, in front of servers bui
 Not tested:
 
 - Claude Code or Claude Desktop as clients.
+- Sign-in against Google itself. The `login` flow is tested against a fake OpenID Connect provider in this repository; the real consent screen, a real Workspace `hd` claim and Google's token endpoint have not been in the loop.
+- A real MCP client going through the sign-in flow.
 - A real identity provider (Keycloak, Entra ID, Okta).
+- Credential rotation against a real service's rate limiting.
 - Tools that use `x-mcp-header` and `Mcp-Param-*` against a real SDK server. Forwarding of those headers is covered only by a unit test against the fake upstream.
 - Load.
 - More than one replica.
 
 ## Related projects
 
-agentgateway (Linux Foundation), IBM ContextForge, ToolHive, Teleport and Pomerium are general MCP gateways. They are broader than this project and cover caller authentication and per-tool policy; agentgateway also exchanges tokens for the upstream. If you need a gateway, use one of those. Docker and Microsoft publish MCP gateways as well; their features were not looked at for this README.
+agentgateway (Linux Foundation), IBM ContextForge, ToolHive, Teleport and Pomerium are general MCP gateways. They are broader than this project and cover caller authentication and per-tool policy; agentgateway also exchanges tokens for the upstream. Docker and Microsoft publish MCP gateways as well; their features were not looked at for this README.
 
-mcpwho does not aggregate servers, translate protocols, or manage anything. It is a reference implementation of one record format and the checks around it, as described at the top. No comparison of features or performance with those projects is claimed beyond the sentence above.
+mcpgate is a self-hosted product in the same spot as mcpwho's team setup, and much larger: by its README on 2026-12-23 it has more than 50 built-in integrations, per-user OAuth tokens for the services behind it, an admin interface, hooks and PII pseudonymization. It is distributed as a container image under BSL 1.1, free in production up to five users. It was not run for this comparison.
+
+Pick one of those when you need per-user credentials at the upstream, integrations you do not want to host as MCP servers yourself, an interface for non-engineers, more than one replica, or a vendor. mcpwho fits when the MCP servers already exist, a YAML file in a repository is an acceptable way to manage access, and a single MIT-licensed binary with nothing else to run is worth more than features. No comparison of performance is claimed.
 
 ## Development
 
@@ -545,10 +661,11 @@ Layout:
 ```text
 cmd/mcpwho            entry point
 internal/auth         token validation, RFC 9728 metadata, WWW-Authenticate
+internal/authserver   built-in authorization server: registration, consent, Google sign-in, tokens
 internal/jwks         JWKS parsing and cached fetching
 internal/identity     identity from claims; the signed assertion for upstreams
 internal/mcp          JSON-RPC envelope, mirrored headers, SSE, tools/list filtering
-internal/policy       tool rules and token buckets
+internal/policy       tool rules, groups and token buckets
 internal/audit        record, hash chain, verify, report
 internal/session      session-to-identity binding for old revisions
 internal/proxy        the HTTP handler

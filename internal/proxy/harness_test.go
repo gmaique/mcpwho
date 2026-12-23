@@ -67,6 +67,9 @@ type harnessOptions struct {
 	refuseOnAudit   bool
 	noSigner        bool
 	allowedOrigins  []string
+	// credentials replaces the single upstream credential with a pool.
+	credentials []Credential
+	cooldown    time.Duration
 }
 
 type harness struct {
@@ -117,12 +120,14 @@ func newHarness(t *testing.T, opts harnessOptions) *harness {
 	}
 	target, _ := url.Parse(upstreamSrv.URL)
 	headers := http.Header{}
-	headers.Set("Authorization", "Bearer "+upstreamToken)
-	route, err := NewRoute("demo", "/mcp/demo", h.baseURL, target, headers, nil, upstreamSrv.Client())
+	if len(opts.credentials) == 0 {
+		headers.Set("Authorization", "Bearer "+upstreamToken)
+	}
+	route, err := NewRoute("demo", "/mcp/demo", h.baseURL, target, headers, opts.credentials, opts.cooldown, nil, upstreamSrv.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
-	other, err := NewRoute("other", "/mcp/other", h.baseURL, target, headers, nil, upstreamSrv.Client())
+	other, err := NewRoute("other", "/mcp/other", h.baseURL, target, headers, opts.credentials, opts.cooldown, nil, upstreamSrv.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,6 +148,12 @@ func newHarness(t *testing.T, opts harnessOptions) *harness {
 	}
 	h.metrics = metrics.New(50, 50)
 
+	// Cooldowns are tested against the fake clock. Other tests measure real
+	// durations, so they keep the real one.
+	var now func() time.Time
+	if len(opts.credentials) > 0 {
+		now = h.clock.Now
+	}
 	h.proxy, err = New(Options{
 		Routes:               []*Route{route, other},
 		Validator:            validator,
@@ -152,6 +163,7 @@ func newHarness(t *testing.T, opts harnessOptions) *harness {
 		RefuseOnAuditFailure: opts.refuseOnAudit,
 		Metrics:              h.metrics,
 		Sessions:             session.NewStore(time.Hour, 100, nil),
+		Now:                  now,
 		BindUnknownSessions:  opts.bindUnknown,
 		AllowedOrigins:       opts.allowedOrigins,
 		RequiredScopes:       opts.requiredScopes,

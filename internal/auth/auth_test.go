@@ -473,3 +473,45 @@ func TestTamperedPayload(t *testing.T) {
 		t.Fatalf("reason = %s, want bad_signature", got)
 	}
 }
+
+func TestRequiredTokenType(t *testing.T) {
+	v, err := NewValidator(Options{
+		Issuer:       issuer,
+		StaticKeys:   []StaticKey{{ID: "dev", Algorithm: "HS256", Secret: secret}},
+		RequiredType: "at+jwt",
+		Now:          clock,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signTyped := func(typ string) string {
+		token := jwt.NewWithClaims(jwt.SigningMethodHS256, baseClaims())
+		token.Header["kid"] = "dev"
+		if typ == "" {
+			delete(token.Header, "typ")
+		} else {
+			token.Header["typ"] = typ
+		}
+		signed, err := token.SignedString(secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return signed
+	}
+	for _, typ := range []string{"at+jwt", "AT+JWT"} {
+		if _, err := v.Validate(context.Background(), signTyped(typ), []string{resource}); err != nil {
+			t.Errorf("typ %q: %v", typ, err)
+		}
+	}
+	// A correctly signed JWT of any other type is not an access token.
+	for _, typ := range []string{"JWT", "mcpwho-identity+jwt", ""} {
+		_, err := v.Validate(context.Background(), signTyped(typ), []string{resource})
+		if err == nil {
+			t.Errorf("typ %q was accepted", typ)
+			continue
+		}
+		if got := reasonOf(t, err); got != ReasonMalformed {
+			t.Errorf("typ %q: reason %s, want %s", typ, got, ReasonMalformed)
+		}
+	}
+}

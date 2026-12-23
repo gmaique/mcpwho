@@ -51,39 +51,45 @@ type ClientDeclared struct {
 // Record is one line of the audit log: one MCP message that reached the
 // proxy with a valid token.
 type Record struct {
-	Seq             uint64          `json:"seq"`
-	Time            string          `json:"time"`
-	RequestID       string          `json:"request_id"`
-	Upstream        string          `json:"upstream"`
-	ProtocolVersion string          `json:"protocol_version,omitempty"`
-	Kind            string          `json:"kind,omitempty"`
-	Method          string          `json:"method,omitempty"`
-	Name            string          `json:"name,omitempty"`
-	RPCID           string          `json:"rpc_id,omitempty"`
-	Agent           string          `json:"agent"`
-	User            string          `json:"user"`
-	Issuer          string          `json:"issuer"`
-	Actors          []string        `json:"actors,omitempty"`
-	TokenID         string          `json:"token_id,omitempty"`
-	ClientDeclared  *ClientDeclared `json:"client_declared,omitempty"`
-	SessionSHA256   string          `json:"session_sha256,omitempty"`
-	TraceID         string          `json:"trace_id,omitempty"`
-	ArgKeys         []string        `json:"arg_keys,omitempty"`
-	ArgsSHA256      string          `json:"args_sha256,omitempty"`
-	Args            json.RawMessage `json:"args,omitempty"`
-	Decision        string          `json:"decision"`
-	DenyReason      string          `json:"deny_reason,omitempty"`
-	Outcome         string          `json:"outcome"`
-	HTTPStatus      int             `json:"http_status"`
-	RPCErrorCode    *int            `json:"rpc_error_code,omitempty"`
-	ResponseBytes   int64           `json:"response_bytes"`
-	Streamed        bool            `json:"streamed,omitempty"`
-	ToolsHidden     int             `json:"tools_hidden,omitempty"`
-	Detail          string          `json:"detail,omitempty"`
-	DurationMS      float64         `json:"duration_ms"`
-	TTFBMS          float64         `json:"ttfb_ms"`
-	PrevHash        string          `json:"prev_hash"`
-	Hash            string          `json:"hash"`
+	Seq       uint64 `json:"seq"`
+	Time      string `json:"time"`
+	RequestID string `json:"request_id"`
+	Upstream  string `json:"upstream"`
+	// Credential names the upstream credential the call was sent with, when
+	// the upstream has a pool of named ones. It is a name, never a secret.
+	Credential string `json:"credential,omitempty"`
+	// CredentialRetries counts the credentials that were tried and refused
+	// by the upstream (rate limited or rejected) before this one.
+	CredentialRetries int             `json:"credential_retries,omitempty"`
+	ProtocolVersion   string          `json:"protocol_version,omitempty"`
+	Kind              string          `json:"kind,omitempty"`
+	Method            string          `json:"method,omitempty"`
+	Name              string          `json:"name,omitempty"`
+	RPCID             string          `json:"rpc_id,omitempty"`
+	Agent             string          `json:"agent"`
+	User              string          `json:"user"`
+	Issuer            string          `json:"issuer"`
+	Actors            []string        `json:"actors,omitempty"`
+	TokenID           string          `json:"token_id,omitempty"`
+	ClientDeclared    *ClientDeclared `json:"client_declared,omitempty"`
+	SessionSHA256     string          `json:"session_sha256,omitempty"`
+	TraceID           string          `json:"trace_id,omitempty"`
+	ArgKeys           []string        `json:"arg_keys,omitempty"`
+	ArgsSHA256        string          `json:"args_sha256,omitempty"`
+	Args              json.RawMessage `json:"args,omitempty"`
+	Decision          string          `json:"decision"`
+	DenyReason        string          `json:"deny_reason,omitempty"`
+	Outcome           string          `json:"outcome"`
+	HTTPStatus        int             `json:"http_status"`
+	RPCErrorCode      *int            `json:"rpc_error_code,omitempty"`
+	ResponseBytes     int64           `json:"response_bytes"`
+	Streamed          bool            `json:"streamed,omitempty"`
+	ToolsHidden       int             `json:"tools_hidden,omitempty"`
+	Detail            string          `json:"detail,omitempty"`
+	DurationMS        float64         `json:"duration_ms"`
+	TTFBMS            float64         `json:"ttfb_ms"`
+	PrevHash          string          `json:"prev_hash"`
+	Hash              string          `json:"hash"`
 }
 
 // seal computes the record hash: SHA-256 over the canonical JSON of the

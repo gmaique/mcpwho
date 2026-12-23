@@ -16,6 +16,7 @@ import (
 
 	"github.com/gmaique/mcpwho/internal/audit"
 	"github.com/gmaique/mcpwho/internal/auth"
+	"github.com/gmaique/mcpwho/internal/authserver"
 	"github.com/gmaique/mcpwho/internal/config"
 	"github.com/gmaique/mcpwho/internal/identity"
 	"github.com/gmaique/mcpwho/internal/jwks"
@@ -27,9 +28,11 @@ import (
 
 // App is a configured proxy ready to serve.
 type App struct {
-	cfg     *config.Config
-	log     *slog.Logger
-	proxy   *proxy.Proxy
+	cfg   *config.Config
+	log   *slog.Logger
+	proxy *proxy.Proxy
+	// login is the built-in authorization server, nil unless configured.
+	login   *authserver.Server
 	audit   *audit.Writer
 	metrics *metrics.Metrics
 }
@@ -47,7 +50,26 @@ func NewLogger(cfg config.Log) *slog.Logger {
 
 // New builds an App. It opens the audit log, so the caller must Close it.
 func New(cfg *config.Config, log *slog.Logger) (*App, error) {
-	validator, err := newValidator(cfg.Auth)
+	routes := make([]*proxy.Route, 0, len(cfg.Upstreams))
+	for _, u := range cfg.Upstreams {
+		route, err := newRoute(cfg, u)
+		if err != nil {
+			return nil, fmt.Errorf("app: upstream %q: %w", u.Name, err)
+		}
+		routes = append(routes, route)
+	}
+
+	var login *authserver.Server
+	var validator *auth.Validator
+	var err error
+	if cfg.Login != nil {
+		if login, err = newLogin(cfg, routes, log); err != nil {
+			return nil, err
+		}
+		validator, err = loginValidator(cfg.Auth, login)
+	} else {
+		validator, err = newValidator(cfg.Auth)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -58,15 +80,6 @@ func New(cfg *config.Config, log *slog.Logger) (*App, error) {
 		if err != nil {
 			return nil, err
 		}
-	}
-
-	routes := make([]*proxy.Route, 0, len(cfg.Upstreams))
-	for _, u := range cfg.Upstreams {
-		route, err := newRoute(cfg, u)
-		if err != nil {
-			return nil, fmt.Errorf("app: upstream %q: %w", u.Name, err)
-		}
-		routes = append(routes, route)
 	}
 
 	engine, err := policy.New(policyConfig(cfg.Policy), time.Now)
@@ -107,7 +120,66 @@ func New(cfg *config.Config, log *slog.Logger) (*App, error) {
 		writer.Close()
 		return nil, err
 	}
-	return &App{cfg: cfg, log: log, proxy: p, audit: writer, metrics: m}, nil
+	return &App{cfg: cfg, log: log, proxy: p, login: login, audit: writer, metrics: m}, nil
+}
+
+// newLogin builds the authorization server that signs people in with Google
+// and issues the proxy's own access tokens, one resource per upstream.
+func newLogin(cfg *config.Config, routes []*proxy.Route, log *slog.Logger) (*authserver.Server, error) {
+	l := cfg.Login
+	opts := authserver.Options{
+		PublicURL:       cfg.PublicURL,
+		Resources:       map[string]string{},
+		ScopesSupported: cfg.Auth.ScopesSupported,
+		Provider: authserver.Provider{
+			ClientID:         l.ClientID,
+			ClientSecret:     l.ClientSecret,
+			AuthorizationURL: l.Endpoints.AuthorizationURL,
+			TokenURL:         l.Endpoints.TokenURL,
+			JWKSURL:          l.Endpoints.JWKSURL,
+			Issuers:          l.Endpoints.Issuers,
+		},
+		AllowedDomains:  l.AllowedDomains,
+		AllowedEmails:   l.AllowedEmails,
+		StatePath:       l.StateFile,
+		AccessTokenTTL:  l.AccessTokenTTL,
+		RefreshTokenTTL: l.RefreshTokenTTL,
+		Logger:          log,
+	}
+	for _, route := range routes {
+		opts.Resources[route.Resource] = route.Name
+	}
+	if l.SigningKeyFile == "" {
+		log.Warn("login.signing_key_file is not set; access tokens stop being accepted when this process exits")
+	} else {
+		key, err := identity.LoadSigningKey(l.SigningKeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("app: login signing key: %w", err)
+		}
+		opts.SigningKey = key
+	}
+	if l.StateFile == "" {
+		log.Warn("login.state_file is not set; registered clients and refresh tokens are lost when this process exits")
+	}
+	return authserver.New(opts)
+}
+
+// loginValidator accepts only the access tokens the built-in authorization
+// server issues: its key, its issuer name, and the access-token type, so
+// that nothing else signed here (an identity assertion, for one) passes for
+// one.
+func loginValidator(cfg config.Auth, login *authserver.Server) (*auth.Validator, error) {
+	return auth.NewValidator(auth.Options{
+		Issuer: login.Issuer(),
+		Leeway: cfg.Leeway,
+		Mapping: identity.ClaimMapping{
+			Agent: cfg.Claims.Agent,
+			User:  cfg.Claims.User,
+			Scope: cfg.Claims.Scope,
+		},
+		StaticKeys:   []auth.StaticKey{{ID: login.KeyID(), Algorithm: "ES256", Public: login.PublicKey()}},
+		RequiredType: authserver.AccessTokenType,
+	})
 }
 
 func newValidator(cfg config.Auth) (*auth.Validator, error) {
@@ -179,8 +251,19 @@ func newRoute(cfg *config.Config, u config.Upstream) (*proxy.Route, error) {
 	for name, value := range u.Headers {
 		headers.Set(name, value)
 	}
+	var credentials []proxy.Credential
 	if u.BearerToken != "" {
-		headers.Set("Authorization", "Bearer "+u.BearerToken)
+		credentials = append(credentials, proxy.Credential{Headers: http.Header{"Authorization": {"Bearer " + u.BearerToken}}})
+	}
+	for _, c := range u.Credentials {
+		cred := proxy.Credential{Name: c.Name, Headers: http.Header{}}
+		for name, value := range c.Headers {
+			cred.Headers.Set(name, value)
+		}
+		if c.BearerToken != "" {
+			cred.Headers.Set("Authorization", "Bearer "+c.BearerToken)
+		}
+		credentials = append(credentials, cred)
 	}
 	client := &http.Client{
 		// No overall timeout: it would cut long-lived SSE streams. The
@@ -199,14 +282,14 @@ func newRoute(cfg *config.Config, u config.Upstream) (*proxy.Route, error) {
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	return proxy.NewRoute(u.Name, u.Prefix, cfg.PublicURL, target, headers, cfg.Auth.ExtraAudiences, client)
+	return proxy.NewRoute(u.Name, u.Prefix, cfg.PublicURL, target, headers, credentials, u.CredentialCooldown, cfg.Auth.ExtraAudiences, client)
 }
 
 func policyConfig(cfg config.Policy) policy.Config {
-	out := policy.Config{DefaultAllow: cfg.Default == "allow"}
+	out := policy.Config{DefaultAllow: cfg.Default == "allow", Groups: cfg.Groups}
 	for _, r := range cfg.Rules {
 		out.Rules = append(out.Rules, policy.Rule{
-			Agents: r.Agents, Users: r.Users, Upstreams: r.Upstreams, Allow: r.Allow, Deny: r.Deny,
+			Agents: r.Agents, Users: r.Users, Groups: r.Groups, Upstreams: r.Upstreams, Allow: r.Allow, Deny: r.Deny,
 		})
 	}
 	limit := func(l *config.RateLimit) *policy.Limit {
@@ -235,14 +318,7 @@ func (a *App) Run(ctx context.Context) error {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 
-	public := http.Handler(a.proxy)
-	if a.cfg.AdminListen == "" {
-		mux := http.NewServeMux()
-		mux.Handle("GET /metrics", admin)
-		mux.Handle("GET /healthz", admin)
-		mux.Handle("/", a.proxy)
-		public = mux
-	}
+	public := a.publicHandler(admin)
 
 	requestCtx, cutStreams := context.WithCancel(context.Background())
 	defer cutStreams()
@@ -291,6 +367,28 @@ func (a *App) Run(ctx context.Context) error {
 	seq, head := a.audit.Head()
 	a.log.Info("audit log closed", "records", seq, "head", head)
 	return runErr
+}
+
+// publicHandler is what MCP clients reach: the proxy, the authorization
+// server when login is configured, and the admin endpoints when they have no
+// listener of their own.
+func (a *App) publicHandler(admin http.Handler) http.Handler {
+	if a.cfg.AdminListen != "" && a.login == nil {
+		return a.proxy
+	}
+	mux := http.NewServeMux()
+	if a.cfg.AdminListen == "" {
+		mux.Handle("GET /metrics", admin)
+		mux.Handle("GET /healthz", admin)
+	}
+	if a.login != nil {
+		handler := a.login.Handler()
+		for _, path := range a.login.Paths() {
+			mux.Handle(path, handler)
+		}
+	}
+	mux.Handle("/", a.proxy)
+	return mux
 }
 
 func (a *App) server(addr string, handler http.Handler, baseContext func(net.Listener) context.Context) *http.Server {

@@ -56,6 +56,18 @@ type denialKey struct {
 	Agent, User, Reason string
 }
 
+type credentialKey struct {
+	Upstream, Credential string
+}
+
+// credentialUse counts the calls an upstream credential ended up carrying.
+type credentialUse struct {
+	calls int
+	// afterRetry counts the calls that reached this credential only after
+	// the upstream refused another one.
+	afterRetry int
+}
+
 // Report aggregates filtered records.
 type Report struct {
 	filter Filter
@@ -67,11 +79,17 @@ type Report struct {
 	last          string
 	groups        map[groupKey]*group
 	denials       map[denialKey]int
+	// credentials is filled only from records that name a credential, which
+	// are those of upstreams configured with a pool.
+	credentials map[credentialKey]*credentialUse
 }
 
 // NewReport returns an empty report for the given filter.
 func NewReport(f Filter) *Report {
-	return &Report{filter: f, groups: map[groupKey]*group{}, denials: map[denialKey]int{}}
+	return &Report{
+		filter: f, groups: map[groupKey]*group{}, denials: map[denialKey]int{},
+		credentials: map[credentialKey]*credentialUse{},
+	}
 }
 
 // Add feeds one record into the report.
@@ -84,6 +102,19 @@ func (r *Report) Add(rec Record) {
 		r.first = rec.Time
 	}
 	r.last = rec.Time
+
+	if rec.Credential != "" {
+		ck := credentialKey{rec.Upstream, rec.Credential}
+		use, ok := r.credentials[ck]
+		if !ok {
+			use = &credentialUse{}
+			r.credentials[ck] = use
+		}
+		use.calls++
+		if rec.CredentialRetries > 0 {
+			use.afterRetry++
+		}
+	}
 
 	key := groupKey{rec.Agent, rec.User, rec.Upstream, rec.Method, rec.Name}
 	if rec.Kind == "response" {
@@ -194,6 +225,9 @@ func (r *Report) Write(w io.Writer) error {
 		return err
 	}
 
+	if err := r.writeCredentials(w); err != nil {
+		return err
+	}
 	if len(r.denials) == 0 {
 		return nil
 	}
@@ -217,6 +251,33 @@ func (r *Report) Write(w io.Writer) error {
 	fmt.Fprintln(tw, "AGENT\tUSER\tREASON\tCOUNT")
 	for _, k := range dkeys {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%d\n", k.Agent, k.User, k.Reason, r.denials[k])
+	}
+	return tw.Flush()
+}
+
+// writeCredentials prints how the calls of pooled upstreams were spread over
+// their credentials. AFTER_RETRY is the part of CALLS that got there because
+// the upstream had refused another credential first.
+func (r *Report) writeCredentials(w io.Writer) error {
+	if len(r.credentials) == 0 {
+		return nil
+	}
+	keys := make([]credentialKey, 0, len(r.credentials))
+	for k := range r.credentials {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].Upstream != keys[j].Upstream {
+			return keys[i].Upstream < keys[j].Upstream
+		}
+		return keys[i].Credential < keys[j].Credential
+	})
+	fmt.Fprintln(w, "\nupstream credentials")
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "UPSTREAM\tCREDENTIAL\tCALLS\tAFTER_RETRY")
+	for _, k := range keys {
+		use := r.credentials[k]
+		fmt.Fprintf(tw, "%s\t%s\t%d\t%d\n", k.Upstream, k.Credential, use.calls, use.afterRetry)
 	}
 	return tw.Flush()
 }

@@ -1,0 +1,81 @@
+# A team gateway: people sign in with their Google account, every MCP server
+# is registered once here, and the rules below decide who may call what.
+#
+# Clients connect to one address per upstream, for example
+#   claude mcp add --transport http grafana https://mcp.example.com/mcp/grafana
+# and are sent to the Google sign-in the first time.
+
+listen: ":8080"
+admin_listen: "127.0.0.1:9090"
+public_url: https://mcp.example.com
+
+login:
+  provider: google
+  # An OAuth client of type "Web application" in your Google Cloud project,
+  # with https://mcp.example.com/oauth/callback as authorized redirect URI.
+  client_id: ${GOOGLE_CLIENT_ID}
+  client_secret: ${GOOGLE_CLIENT_SECRET}
+  # Who gets in. A domain admits every account of that Google Workspace
+  # organization; an e-mail admits one account. At least one is required.
+  allowed_domains: [example.com]
+  allowed_emails: [contractor@example.org]
+  signing_key_file: /var/lib/mcpwho/token-key.pem
+  state_file: /var/lib/mcpwho/login.json
+  access_token_ttl: 1h
+  refresh_token_ttl: 168h
+
+auth:
+  required_scopes: [mcp:call]
+  scopes_supported: [mcp:call]
+
+identity_header:
+  signing_key_file: /var/lib/mcpwho/identity-key.pem
+
+upstreams:
+  - name: grafana
+    prefix: /mcp/grafana
+    url: https://grafana-mcp.internal.example.com/mcp
+    bearer_token: ${GRAFANA_MCP_TOKEN}
+
+  # Three accounts of the same service. Calls take them in turn; one that the
+  # upstream answers 429 to is set aside until its Retry-After passes and the
+  # other two carry the load. The audit record names the account used.
+  - name: metrics
+    prefix: /mcp/metrics
+    url: https://metrics-mcp.internal.example.com/mcp
+    credential_cooldown: 1m
+    credentials:
+      - name: account-a
+        headers:
+          X-Api-Key: ${METRICS_KEY_A}
+      - name: account-b
+        headers:
+          X-Api-Key: ${METRICS_KEY_B}
+      - name: account-c
+        headers:
+          X-Api-Key: ${METRICS_KEY_C}
+
+audit:
+  path: /var/log/mcpwho/audit.jsonl
+
+policy:
+  default: deny
+  groups:
+    sre: [alice@example.com, bob@example.com]
+    support: ["*@example.com"]
+  rules:
+    # SRE may do anything on both servers.
+    - groups: [sre]
+      allow: ["*"]
+    # Everyone else in the company may read.
+    - groups: [support]
+      allow: ["get_*", "list_*", "search_*", "query_*"]
+    # The contractor sees dashboards and nothing else.
+    - users: [contractor@example.org]
+      upstreams: [grafana]
+      allow: ["get_dashboard*", "search_dashboards"]
+    # Nobody silences alerts through an agent.
+    - agents: ["*"]
+      deny: ["silence_*", "delete_*"]
+  rate_limits:
+    per_user: {rate: 120, per: 1m, burst: 30}

@@ -23,6 +23,10 @@ type Binding struct {
 	Principal string
 	// Client is the clientInfo declared at initialize, if any.
 	Client *mcp.ClientInfo
+	// Credential names the upstream credential the session was opened with.
+	// An upstream session belongs to the account that initialized it, so
+	// every later request of the session has to use the same one.
+	Credential string
 }
 
 type entry struct {

@@ -55,8 +55,11 @@ type Route struct {
 	Name   string
 	Prefix string
 	Target *url.URL
-	// Headers are the proxy's own credentials for the upstream.
+	// Headers are sent to the upstream with every call, whichever credential
+	// is used.
 	Headers http.Header
+	// pool holds the proxy's own credentials for the upstream.
+	pool *credentialPool
 	// Resource is the canonical URL of this route, which is also the
 	// audience tokens must carry.
 	Resource    string
@@ -67,7 +70,12 @@ type Route struct {
 
 // NewRoute derives the resource identifier and metadata location of a route
 // from the proxy's public origin.
-func NewRoute(name, prefix, publicURL string, target *url.URL, headers http.Header, extraAudiences []string, client *http.Client) (*Route, error) {
+//
+// headers go to the upstream with every call. credentials are the accounts
+// the proxy can call the upstream with; with more than one, calls rotate
+// among them and one that the upstream rate limits or rejects is set aside
+// for cooldown (DefaultCredentialCooldown when zero).
+func NewRoute(name, prefix, publicURL string, target *url.URL, headers http.Header, credentials []Credential, cooldown time.Duration, extraAudiences []string, client *http.Client) (*Route, error) {
 	resource := strings.TrimRight(publicURL, "/") + strings.TrimSuffix(prefix, "/")
 	if prefix == "/" {
 		resource = strings.TrimRight(publicURL, "/")
@@ -81,6 +89,7 @@ func NewRoute(name, prefix, publicURL string, target *url.URL, headers http.Head
 		Prefix:      prefix,
 		Target:      target,
 		Headers:     headers,
+		pool:        newCredentialPool(credentials, cooldown, nil),
 		Resource:    resource,
 		MetadataURL: metadataURL,
 		Audiences:   append([]string{resource}, extraAudiences...),
@@ -169,6 +178,12 @@ func New(opts Options) (*Proxy, error) {
 			return nil, fmt.Errorf("proxy: allowed origin: %w", err)
 		}
 		origins[origin] = struct{}{}
+	}
+	for _, route := range opts.Routes {
+		if route.pool == nil {
+			route.pool = newCredentialPool(nil, 0, nil)
+		}
+		route.pool.now = opts.Now
 	}
 	return &Proxy{opts: opts, routes: opts.Routes, origins: origins, log: opts.Logger, now: opts.Now}, nil
 }
@@ -288,11 +303,15 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 // call is the state of one message as it moves through the proxy.
 type call struct {
 	route *Route
-	id    identity.Identity
-	msg   *mcp.Message
-	rec   audit.Record
-	start time.Time
-	out   *recorder
+	// pinned is the credential the call's session was opened with. A call
+	// that has one is sent with it and with no other.
+	pinned   string
+	isPinned bool
+	id       identity.Identity
+	msg      *mcp.Message
+	rec      audit.Record
+	start    time.Time
+	out      *recorder
 }
 
 func (p *Proxy) serveMCP(w http.ResponseWriter, r *http.Request, route *Route) {
@@ -524,7 +543,14 @@ func (p *Proxy) checkSession(c *call, r *http.Request) bool {
 	c.rec.SessionSHA256 = hashSessionID(sessionID)
 	binding, known := p.opts.Sessions.Lookup(c.route.Name, sessionID)
 	if !known && p.opts.BindUnknownSessions {
-		binding, _ = p.opts.Sessions.Bind(c.route.Name, sessionID, session.Binding{Principal: c.id.Key()})
+		// The proxy does not know which credential opened this session. With
+		// a pool it can only guess; a wrong guess makes the upstream answer
+		// "session not found" and the client initializes again.
+		adopted := session.Binding{Principal: c.id.Key()}
+		if i, ok := c.route.pool.pick(nil); ok {
+			adopted.Credential = c.route.pool.creds[i].Name
+		}
+		binding, _ = p.opts.Sessions.Bind(c.route.Name, sessionID, adopted)
 		known = true
 	}
 	// Unknown and foreign sessions get the same answer, so a caller probing
@@ -538,6 +564,7 @@ func (p *Proxy) checkSession(c *call, r *http.Request) bool {
 		p.deny(c, http.StatusNotFound, mcp.CodeSessionNotFound, message, ReasonSessionMismatch, audit.OutcomeDenied, 0)
 		return false
 	}
+	c.pinned, c.isPinned = binding.Credential, true
 	if c.rec.ClientDeclared == nil && binding.Client != nil {
 		c.rec.ClientDeclared = &audit.ClientDeclared{Name: binding.Client.Name, Version: binding.Client.Version, Source: "session"}
 	}

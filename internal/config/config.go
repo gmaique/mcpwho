@@ -32,7 +32,11 @@ type Config struct {
 	// request that carries an Origin header is refused.
 	AllowedOrigins []string `yaml:"allowed_origins"`
 
-	Auth           Auth           `yaml:"auth"`
+	Auth Auth `yaml:"auth"`
+	// Login, when set, makes the proxy its own authorization server: people
+	// sign in with a Google account and the proxy issues the access tokens.
+	// It replaces auth.issuer and the keys under auth.
+	Login          *Login         `yaml:"login"`
 	IdentityHeader IdentityHeader `yaml:"identity_header"`
 	Upstreams      []Upstream     `yaml:"upstreams"`
 	Audit          Audit          `yaml:"audit"`
@@ -60,6 +64,38 @@ type Auth struct {
 	RequiredScopes       []string `yaml:"required_scopes"`
 	ScopesSupported      []string `yaml:"scopes_supported"`
 	Claims               Claims   `yaml:"claims"`
+}
+
+// Login configures the built-in authorization server.
+type Login struct {
+	// Provider is the identity provider people sign in with. Only "google".
+	Provider     string `yaml:"provider"`
+	ClientID     string `yaml:"client_id"`
+	ClientSecret string `yaml:"client_secret"`
+	// AllowedDomains admits every account of these Google Workspace
+	// organizations. AllowedEmails admits single accounts. At least one of
+	// the two is required: without them any Google account could sign in.
+	AllowedDomains []string `yaml:"allowed_domains"`
+	AllowedEmails  []string `yaml:"allowed_emails"`
+	// SigningKeyFile holds the EC P-256 key that signs access tokens. Without
+	// it a key is generated at start and every token dies with the process.
+	SigningKeyFile string `yaml:"signing_key_file"`
+	// StateFile keeps registered clients and refresh tokens (hashed) across
+	// restarts. Without it they are held in memory.
+	StateFile       string        `yaml:"state_file"`
+	AccessTokenTTL  time.Duration `yaml:"access_token_ttl"`
+	RefreshTokenTTL time.Duration `yaml:"refresh_token_ttl"`
+	// Endpoints overrides the provider's addresses. It exists for tests and
+	// for the demo; Google's are the default.
+	Endpoints LoginEndpoints `yaml:"endpoints"`
+}
+
+// LoginEndpoints are the identity provider's addresses.
+type LoginEndpoints struct {
+	AuthorizationURL string   `yaml:"authorization_url"`
+	TokenURL         string   `yaml:"token_url"`
+	JWKSURL          string   `yaml:"jwks_url"`
+	Issuers          []string `yaml:"issuers"`
 }
 
 // StaticKey is a verification key held in the configuration.
@@ -91,11 +127,27 @@ type Upstream struct {
 	Prefix string `yaml:"prefix"`
 	URL    string `yaml:"url"`
 	// BearerToken is the proxy's own credential for this upstream.
-	BearerToken string            `yaml:"bearer_token"`
-	Headers     map[string]string `yaml:"headers"`
+	BearerToken string `yaml:"bearer_token"`
+	// Headers are sent with every call to this upstream, whichever
+	// credential is used.
+	Headers map[string]string `yaml:"headers"`
+	// Credentials is a pool of accounts for this upstream, used in turn. It
+	// replaces BearerToken.
+	Credentials []Credential `yaml:"credentials"`
+	// CredentialCooldown is how long a credential is set aside after the
+	// upstream answers 429, 401 or 403 to it without a Retry-After.
+	CredentialCooldown time.Duration `yaml:"credential_cooldown"`
 	// ResponseHeaderTimeout bounds how long the upstream may take to start
 	// responding. It does not bound the length of a stream.
 	ResponseHeaderTimeout time.Duration `yaml:"response_header_timeout"`
+}
+
+// Credential is one account of an upstream's pool.
+type Credential struct {
+	// Name appears in the audit log and in metrics.
+	Name        string            `yaml:"name"`
+	BearerToken string            `yaml:"bearer_token"`
+	Headers     map[string]string `yaml:"headers"`
 }
 
 // Audit configures the audit log.
@@ -109,15 +161,18 @@ type Audit struct {
 
 // Policy configures tool access and rate limits.
 type Policy struct {
-	Default    string     `yaml:"default"`
-	Rules      []Rule     `yaml:"rules"`
-	RateLimits RateLimits `yaml:"rate_limits"`
+	Default string `yaml:"default"`
+	// Groups maps a group name to the users (globs) that belong to it.
+	Groups     map[string][]string `yaml:"groups"`
+	Rules      []Rule              `yaml:"rules"`
+	RateLimits RateLimits          `yaml:"rate_limits"`
 }
 
 // Rule is one policy rule.
 type Rule struct {
 	Agents    []string `yaml:"agents"`
 	Users     []string `yaml:"users"`
+	Groups    []string `yaml:"groups"`
 	Upstreams []string `yaml:"upstreams"`
 	Allow     []string `yaml:"allow"`
 	Deny      []string `yaml:"deny"`
@@ -186,6 +241,8 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
+var credentialName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+
 var envRef = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 
 // Parse decodes a configuration document. Unknown keys are errors, so a
@@ -224,10 +281,21 @@ func (c *Config) expand(lookupEnv func(string) (string, bool)) error {
 	for i := range c.Auth.StaticKeys {
 		c.Auth.StaticKeys[i].Secret = expand(c.Auth.StaticKeys[i].Secret)
 	}
+	if c.Login != nil {
+		c.Login.ClientID = expand(c.Login.ClientID)
+		c.Login.ClientSecret = expand(c.Login.ClientSecret)
+	}
 	for i := range c.Upstreams {
 		c.Upstreams[i].BearerToken = expand(c.Upstreams[i].BearerToken)
 		for name, value := range c.Upstreams[i].Headers {
 			c.Upstreams[i].Headers[name] = expand(value)
+		}
+		for j := range c.Upstreams[i].Credentials {
+			cred := &c.Upstreams[i].Credentials[j]
+			cred.BearerToken = expand(cred.BearerToken)
+			for name, value := range cred.Headers {
+				cred.Headers[name] = expand(value)
+			}
 		}
 	}
 	if len(missing) > 0 {
@@ -246,6 +314,21 @@ func (c *Config) applyDefaults() {
 		c.Listen = ":8080"
 	}
 	c.PublicURL = strings.TrimRight(c.PublicURL, "/")
+	if c.Login != nil {
+		if c.Login.Provider == "" {
+			c.Login.Provider = "google"
+		}
+		def(&c.Login.AccessTokenTTL, time.Hour)
+		def(&c.Login.RefreshTokenTTL, 7*24*time.Hour)
+		// The proxy is the issuer of the tokens it accepts. Its tokens name
+		// the client in client_id and the person, by e-mail, in sub.
+		if c.Auth.Issuer == "" {
+			c.Auth.Issuer = c.PublicURL
+		}
+		if len(c.Auth.Claims.Agent) == 0 {
+			c.Auth.Claims.Agent = []string{"client_id"}
+		}
+	}
 	def(&c.Auth.JWKSCacheTTL, 10*time.Minute)
 	def(&c.Auth.JWKSMinRefreshInterval, 30*time.Second)
 	if len(c.Auth.AuthorizationServers) == 0 && c.Auth.Issuer != "" {
@@ -270,6 +353,7 @@ func (c *Config) applyDefaults() {
 			u.Prefix = strings.TrimRight(u.Prefix, "/")
 		}
 		def(&u.ResponseHeaderTimeout, 2*time.Minute)
+		def(&u.CredentialCooldown, time.Minute)
 	}
 	if c.Audit.Path == "" {
 		c.Audit.Path = "mcpwho-audit.jsonl"
@@ -329,11 +413,15 @@ func (c *Config) validate() error {
 		c.AllowedOrigins[i] = origin
 	}
 
-	if c.Auth.Issuer == "" {
-		add("auth.issuer: required")
-	}
-	if c.Auth.JWKSURL == "" && len(c.Auth.StaticKeys) == 0 {
-		add("auth: set jwks_url or static_keys")
+	if c.Login != nil {
+		c.validateLogin(add)
+	} else {
+		if c.Auth.Issuer == "" {
+			add("auth.issuer: required (or configure login)")
+		}
+		if c.Auth.JWKSURL == "" && len(c.Auth.StaticKeys) == 0 {
+			add("auth: set jwks_url or static_keys")
+		}
 	}
 	if c.Auth.JWKSURL != "" {
 		if err := absoluteURL(c.Auth.JWKSURL); err != nil {
@@ -370,7 +458,8 @@ func (c *Config) validate() error {
 		if !strings.HasPrefix(u.Prefix, "/") {
 			add("upstreams[%d].prefix: must start with /", i)
 		}
-		if strings.HasPrefix(u.Prefix, "/.well-known") || u.Prefix == "/metrics" || u.Prefix == "/healthz" {
+		if strings.HasPrefix(u.Prefix, "/.well-known") || u.Prefix == "/metrics" || u.Prefix == "/healthz" ||
+			u.Prefix == "/oauth" || strings.HasPrefix(u.Prefix, "/oauth/") {
 			add("upstreams[%d].prefix: %q is reserved", i, u.Prefix)
 		}
 		if prefixes[u.Prefix] {
@@ -389,6 +478,34 @@ func (c *Config) validate() error {
 			for name := range u.Headers {
 				if http.CanonicalHeaderKey(name) == "Authorization" {
 					add("upstreams[%d]: set bearer_token or an Authorization header, not both", i)
+				}
+			}
+		}
+		if u.BearerToken != "" && len(u.Credentials) > 0 {
+			add("upstreams[%d]: set bearer_token or credentials, not both", i)
+		}
+		if u.CredentialCooldown < 0 {
+			add("upstreams[%d].credential_cooldown: must not be negative", i)
+		}
+		credNames := map[string]bool{}
+		for j, cred := range u.Credentials {
+			switch {
+			case !credentialName.MatchString(cred.Name):
+				add("upstreams[%d].credentials[%d].name: required, letters, digits, dot, dash and underscore only", i, j)
+			case credNames[cred.Name]:
+				add("upstreams[%d].credentials[%d].name: %q is used twice", i, j, cred.Name)
+			}
+			credNames[cred.Name] = true
+			if cred.BearerToken == "" && len(cred.Headers) == 0 {
+				add("upstreams[%d].credentials[%d]: needs bearer_token or headers", i, j)
+			}
+			for name := range cred.Headers {
+				canonical := http.CanonicalHeaderKey(name)
+				if canonical == http.CanonicalHeaderKey(c.IdentityHeader.Name) {
+					add("upstreams[%d].credentials[%d].headers: %q is the identity header", i, j, name)
+				}
+				if canonical == "Authorization" && cred.BearerToken != "" {
+					add("upstreams[%d].credentials[%d]: set bearer_token or an Authorization header, not both", i, j)
 				}
 			}
 		}
@@ -413,6 +530,59 @@ func (c *Config) validate() error {
 		return errors.New(strings.Join(problems, "; "))
 	}
 	return nil
+}
+
+// validateLogin checks the login section. With it the proxy trusts only the
+// tokens it issues, so the settings that name another issuer are refused
+// instead of being silently ignored.
+func (c *Config) validateLogin(add func(string, ...any)) {
+	l := c.Login
+	if l.Provider != "google" {
+		add("login.provider: only google is supported")
+	}
+	if l.ClientID == "" || l.ClientSecret == "" {
+		add("login: client_id and client_secret are required")
+	}
+	if len(l.AllowedDomains) == 0 && len(l.AllowedEmails) == 0 {
+		add("login: set allowed_domains or allowed_emails; without them any Google account could sign in")
+	}
+	for i, domain := range l.AllowedDomains {
+		if domain == "" || strings.ContainsAny(domain, "@/ ") {
+			add("login.allowed_domains[%d]: %q is not a domain", i, domain)
+		}
+		l.AllowedDomains[i] = strings.ToLower(domain)
+	}
+	for i, email := range l.AllowedEmails {
+		if at := strings.IndexByte(email, '@'); at <= 0 || at == len(email)-1 || strings.ContainsAny(email, " *") {
+			add("login.allowed_emails[%d]: %q is not an e-mail address", i, email)
+		}
+		l.AllowedEmails[i] = strings.ToLower(email)
+	}
+	if l.AccessTokenTTL < 0 || l.RefreshTokenTTL < 0 {
+		add("login: token lifetimes must not be negative")
+	}
+	if c.Auth.Issuer != c.PublicURL {
+		add("auth.issuer: with login the issuer is public_url; remove it")
+	}
+	if c.Auth.JWKSURL != "" || len(c.Auth.StaticKeys) > 0 {
+		add("auth: with login, jwks_url and static_keys must not be set")
+	}
+	if len(c.Auth.AuthorizationServers) > 1 || (len(c.Auth.AuthorizationServers) == 1 && c.Auth.AuthorizationServers[0] != c.PublicURL) {
+		add("auth.authorization_servers: with login the proxy is the only authorization server; remove it")
+	}
+	if c.Auth.Claims.User != "sub" {
+		add("auth.claims.user: with login the user is always the sub claim; remove it")
+	}
+	for name, raw := range map[string]string{
+		"authorization_url": l.Endpoints.AuthorizationURL, "token_url": l.Endpoints.TokenURL, "jwks_url": l.Endpoints.JWKSURL,
+	} {
+		if raw == "" {
+			continue
+		}
+		if err := absoluteURL(raw); err != nil {
+			add("login.endpoints.%s: %v", name, err)
+		}
+	}
 }
 
 func absoluteURL(raw string) error {

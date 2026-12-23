@@ -9,10 +9,13 @@ import (
 
 // Rule grants or refuses tools to the callers it selects.
 type Rule struct {
-	// Agents selects callers by agent identity. Required.
+	// Agents selects callers by agent identity. Empty means any agent.
 	Agents []string
 	// Users narrows the rule to these end users. Empty means any user.
 	Users []string
+	// Groups narrows the rule to users who belong to at least one of these
+	// groups. When Users is set as well, a user has to satisfy both.
+	Groups []string
 	// Upstreams narrows the rule to these upstream names. Empty means any.
 	Upstreams []string
 	Allow     []string
@@ -23,6 +26,9 @@ type Rule struct {
 type Config struct {
 	// DefaultAllow decides calls that no rule mentions.
 	DefaultAllow bool
+	// Groups maps a group name to the user patterns that belong to it. The
+	// proxy has no other source of membership: tokens are not asked for it.
+	Groups       map[string][]string
 	Rules        []Rule
 	PerAgent     *Limit
 	PerUser      *Limit
@@ -59,9 +65,28 @@ type Engine struct {
 // New validates cfg and returns an Engine. now is the clock used for rate
 // limiting.
 func New(cfg Config, now func() time.Time) (*Engine, error) {
+	for name, members := range cfg.Groups {
+		if name == "" {
+			return nil, fmt.Errorf("policy: a group has an empty name")
+		}
+		if len(members) == 0 {
+			return nil, fmt.Errorf("policy: group %q has no members", name)
+		}
+		if err := validatePatterns(members); err != nil {
+			return nil, fmt.Errorf("policy: group %q: %w", name, err)
+		}
+	}
 	for i, r := range cfg.Rules {
-		if len(r.Agents) == 0 {
-			return nil, fmt.Errorf("policy: rule %d: agents must not be empty", i)
+		// A rule has to say who it is about. One that names nobody would
+		// apply to every caller, and that is too easy to write by leaving a
+		// line out; "agents: ['*']" says the same thing on purpose.
+		if len(r.Agents) == 0 && len(r.Users) == 0 && len(r.Groups) == 0 {
+			return nil, fmt.Errorf("policy: rule %d: needs agents, users or groups", i)
+		}
+		for _, group := range r.Groups {
+			if _, ok := cfg.Groups[group]; !ok {
+				return nil, fmt.Errorf("policy: rule %d: group %q is not defined", i, group)
+			}
 		}
 		if len(r.Allow) == 0 && len(r.Deny) == 0 {
 			return nil, fmt.Errorf("policy: rule %d: needs an allow or a deny list", i)
@@ -105,10 +130,13 @@ func (e *Engine) RestrictsTools() bool {
 func (e *Engine) CheckTool(agent, user, upstream, tool string) Decision {
 	matchedAllow := false
 	for _, r := range e.cfg.Rules {
-		if !matchAny(r.Agents, agent) {
+		if len(r.Agents) > 0 && !matchAny(r.Agents, agent) {
 			continue
 		}
 		if len(r.Users) > 0 && !matchAny(r.Users, user) {
+			continue
+		}
+		if len(r.Groups) > 0 && !e.inAnyGroup(r.Groups, user) {
 			continue
 		}
 		if len(r.Upstreams) > 0 && !matchAny(r.Upstreams, upstream) {
@@ -125,6 +153,15 @@ func (e *Engine) CheckTool(agent, user, upstream, tool string) Decision {
 		return allowed
 	}
 	return Decision{Reason: ReasonToolNotAllowed}
+}
+
+func (e *Engine) inAnyGroup(groups []string, user string) bool {
+	for _, group := range groups {
+		if matchAny(e.cfg.Groups[group], user) {
+			return true
+		}
+	}
+	return false
 }
 
 // CheckRequestRate applies the per-agent and per-user limits, which count
