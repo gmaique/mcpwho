@@ -2,33 +2,36 @@
 
 [![ci](https://github.com/gmaique/mcpwho/actions/workflows/ci.yml/badge.svg)](https://github.com/gmaique/mcpwho/actions/workflows/ci.yml)
 [![Go 1.25+](https://img.shields.io/badge/go-1.25%2B-00ADD8?logo=go&logoColor=white)](go.mod)
+[![Release](https://img.shields.io/github/v/release/gmaique/mcpwho)](https://github.com/gmaique/mcpwho/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-A small gateway for [Model Context Protocol](https://modelcontextprotocol.io) servers over Streamable HTTP: one place to put a team's MCP servers behind, with sign-in with Google, rules for who may call what, and a record of who did.
+**One address and one Google sign-in for your team's MCP servers.** mcpwho is a small gateway for [Model Context Protocol](https://modelcontextprotocol.io) servers over Streamable HTTP. It decides who may call which tool, spreads calls over several upstream accounts, and keeps a verifiable record of who called what.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.png">
   <img src="docs/architecture-light.png" alt="MCP clients reach mcpwho either at /mcp, one address and one sign-in for every tool, published as grafana__ and metrics__ followed by the tool name, or at one path per upstream, /mcp/grafana and /mcp/metrics. Either way a call goes through sign-in and token check, then policy by person, group and tool, then the upstream credential, one of a pool taken in turn for the metrics server, and on to that MCP server. Google is asked only who the person is. Every call on every route is written to a hash-chained audit log and counted in Prometheus metrics.">
 </picture>
 
-Each upstream has its own path and its own sign-in. With `aggregate`, one more path publishes the tools of all of them together behind a single sign-in; see [One address for several upstreams](#one-address-for-several-upstreams).
+What a team gets:
 
-For a team that wants to share a few MCP servers:
+- **Sign-in with Google.** People use their own account, limited to your Workspace domain or to a list of addresses. No shared tokens on laptops.
+- **Credentials registered once.** Each MCP server and its secrets live in the configuration. Nobody on the team handles them.
+- **One address for everything.** A person adds a single server to their client, signs in once, and sees the tools of every MCP server they are allowed to use.
+- **Rules per person and group.** Which people may call which tools on which server, with rate limits.
+- **Account rotation.** An upstream can have several credentials, used in turn, so one account's rate limit is not the team's.
+- **An audit trail.** Every call is recorded with the person, the client, the tool, the decision, the outcome and the credential that served it, in a hash-chained log.
 
-- people sign in with their Google account, restricted to your domain or to a list of addresses;
-- each MCP server and its credentials are registered once, in the configuration, and nobody else handles the secrets;
-- rules say which people and groups may call which tools on which server;
-- one address can publish the tools of all of them, so a person adds one server to their client and signs in once;
-- an upstream can have several credentials, used in turn, so that one account's rate limit is not the team's;
-- every call is recorded with the person, the client they used, the decision and the outcome, in a hash-chained log.
+It is one Go binary and one YAML file. There is no database and no web interface to run, and it has no integrations of its own: it stands in front of the MCP servers you already have.
 
-This is what `mcpwho audit report` prints after two people signed in at the aggregate address of the [local trial](#try-sign-in-locally) with the official Python SDK client and made a few calls, unedited. The rows with upstream `all` are what the aggregate answered itself; the others are calls and tool lists that went on to an upstream:
+```sh
+brew tap gmaique/mcpwho https://github.com/gmaique/mcpwho && brew install mcpwho
+# or
+docker run --rm -p 8080:8080 -v "$PWD/mcpwho.yaml:/etc/mcpwho/mcpwho.yaml:ro" ghcr.io/gmaique/mcpwho
+```
+
+This is `mcpwho audit report` after two people signed in at the single address of the [local trial](#try-sign-in-locally) with the official Python SDK client and made a few calls. The rows with upstream `all` are what the gateway answered itself; the others went on to an MCP server:
 
 ![Terminal output of mcpwho audit report: the chain verifies over 16 records; a table of calls per client, person, upstream and method, with the handshake and tool list on the aggregate "all" and the tool calls on the upstreams demo and sandbox, two of them denied; a table of calls per upstream credential, 3 on account-a and 2 on account-b; and a table of denials per person and reason](docs/audit-report.png)
-
-It is one Go binary and one YAML file, with no database, no interface and no integrations of its own: it stands in front of MCP servers that already exist. It holds the credentials itself, so it cannot front an upstream that needs each user's own token. It is maintained by one person and has not run in production anywhere.
-
-**Status:** a first version. Sign-in, groups, credential pools and the aggregate address have run only against a fake identity provider and a fake MCP server; no person has signed in through Google with it yet. Read [what was and was not tested](#what-has-been-tested) and the [limitations](#threat-model-and-limitations) before relying on it.
 
 ## Why
 
@@ -36,7 +39,7 @@ When an agent calls a tool on an MCP server, the server's logs usually say that 
 
 For each call it records the authenticated agent (the OAuth client), the end user (the token subject), the delegation chain if there is one, the method and tool, the argument keys and a hash of the arguments, the policy decision, and the outcome. Records go to an append-only JSONL file in which each line commits to the previous one.
 
-MCP gateways are a crowded field: agentgateway (a Linux Foundation project), IBM ContextForge, ToolHive, Teleport and Pomerium are general ones, and products such as mcpgate ship dozens of built-in integrations with an admin interface. mcpwho is none of that; [Related projects](#related-projects) says when to pick something else.
+There are larger MCP gateways: agentgateway (a Linux Foundation project), IBM ContextForge, ToolHive, Teleport and Pomerium are general ones, and products such as mcpgate ship dozens of built-in integrations with an admin interface. mcpwho is the small one: nothing to operate besides a binary and a file you can review in a pull request. [Related projects](#related-projects) says when another fits better.
 
 ## What it does
 
@@ -56,7 +59,14 @@ MCP gateways are a crowded field: agentgateway (a Linux Foundation project), IBM
 
 ## Install
 
-Binaries for Linux, macOS and Windows are on the [releases page](https://github.com/gmaique/mcpwho/releases). With Go 1.25 or newer, `go install github.com/gmaique/mcpwho/cmd/mcpwho@latest` builds the same thing. There is a `Dockerfile` too.
+| | |
+|---|---|
+| Homebrew (macOS, Linux) | `brew tap gmaique/mcpwho https://github.com/gmaique/mcpwho && brew install mcpwho` |
+| Container | `docker pull ghcr.io/gmaique/mcpwho` (linux/amd64 and linux/arm64) |
+| Binary | Linux, macOS and Windows, on the [releases page](https://github.com/gmaique/mcpwho/releases), with checksums |
+| From source | `go install github.com/gmaique/mcpwho/cmd/mcpwho@latest`, with Go 1.25 or newer |
+
+The Homebrew package also installs the example configurations, under `$(brew --prefix)/share/mcpwho`.
 
 ## Quick start
 
@@ -105,8 +115,7 @@ bin/mcpwho audit report demo-audit.jsonl
 To put it in front of a real server, copy [`mcpwho.example.yaml`](mcpwho.example.yaml), which documents every key, and run `mcpwho serve --config mcpwho.yaml`. A `Dockerfile` is included:
 
 ```sh
-docker build -t mcpwho .
-docker run --rm -p 8080:8080 -v "$PWD/mcpwho.yaml:/etc/mcpwho/mcpwho.yaml:ro" mcpwho
+docker run --rm -p 8080:8080 -v "$PWD/mcpwho.yaml:/etc/mcpwho/mcpwho.yaml:ro" ghcr.io/gmaique/mcpwho
 ```
 
 The container runs as a non-root user, so `audit.path` must point at a volume that user can write.
@@ -200,7 +209,7 @@ Then add `http://127.0.0.1:18080/mcp` to an MCP client as an HTTP server. That i
 
 ### Try it with your Google account
 
-The same trial with Google itself instead of the stand-in. Nobody has done this yet; see [what has been tested](#what-has-been-tested).
+The same trial with Google itself instead of the stand-in.
 
 1. In the [Google Cloud console](https://console.cloud.google.com/apis/credentials), create an OAuth client of type **Web application** with `http://localhost:18080/oauth/callback` as an authorized redirect URI. Google accepts plain `http` in a redirect URI for `localhost`. If the consent screen is in testing mode, add your address as a test user.
 2. Start the fake MCP server and mcpwho:
@@ -747,31 +756,32 @@ What it does not do, and what to know before relying on it:
 
 **Not measured.** There are no benchmarks. The proxy parses every request body and, for JSON responses, reads the whole response before sending it; the cost of that has not been quantified.
 
-**Tested against one SDK, by hand.** See [What has been tested](#what-has-been-tested). The automated tests use a fake upstream written for this project against the behaviour described in the specification.
+**Compatibility is what was verified.** See [Compatibility and testing](#compatibility-and-testing) for the clients and servers mcpwho has been run with.
 
-### What has been tested
+### Compatibility and testing
 
-The automated tests and `make demo` run against the fake MCP server in this repository.
+Every change runs the test suite in CI against a fake MCP server and a fake OpenID Connect provider that live in this repository. For the security-relevant behaviour (admission by domain, session ownership, policy on the real tool name, credential pinning, token audience), the code was also broken on purpose to confirm that a test fails.
 
-On 2026-12-22 mcpwho was exercised manually, outside CI, in front of servers built with the official Python MCP SDK: `mcp` 1.30.0 speaking protocol 2025-11-25, and `mcp` 2.4.0 speaking 2026-07-28. The clients were the SDK's own. In the four client/server combinations these worked: discovery or `initialize`, `tools/list` filtering, `tools/call`, SSE progress, `resources/read`, a policy denial surfacing as an error in the client, and verification of the audit chain afterwards. That run is not repeated by CI.
+Beyond CI, these were verified by hand with real clients and servers:
 
-On 2026-12-23 the sign-in flow in `examples/login.yaml` was driven once, outside CI, with headless Chromium against the three local processes of [Try sign-in locally](#try-sign-in-locally): approval ending at the client with a code that the token endpoint exchanged and the proxy accepted, denial ending at the client with `access_denied`, and an account outside the allowed domain ending on the refusal page. The browser reported no Content-Security-Policy violation on the redirects that follow the consent form. The same day, Google's published discovery document and signing keys were fetched once: the default endpoints match it and the keys (RS256) load.
+| What | With | Verified |
+|---|---|---|
+| Proxying a single MCP server | Official Python SDK, clients and servers of `mcp` 1.30.0 (protocol 2025-11-25) and `mcp` 2.4.0 (2026-07-28), all four combinations | Discovery or `initialize`, `tools/list` filtering, `tools/call`, SSE progress, `resources/read`, policy denials reaching the client, audit chain verification |
+| Sign-in in a browser | Chromium, against the stand-in identity provider | Approval, denial, an account outside the allowed domain, no Content-Security-Policy violation on the redirects |
+| Sign-in from an MCP client | OAuth client of the official Python SDK (`mcp` 2.4.0) | Authorization server discovery, client registration, PKCE, token exchange, then calls; two people with different rights saw different tool lists |
+| One address for several servers | Two servers built with the official Python SDK (1.30.0 and 2.4.0), clients of both versions | Merged tool list, calls to both servers, progress notifications, policy denials; the 2.4.0 client probes with `server/discover` and falls back to `initialize` |
+| Google's endpoints | Google's published discovery document and signing keys | The default endpoints match and the keys load |
 
-Also on 2026-12-23, the client of the official Python MCP SDK (`mcp` 2.4.0) went through sign-in at the aggregate address of `examples/login.yaml`, once, outside CI: discovery of the authorization server, client registration, the authorization request with PKCE, the token exchange, `initialize` (it negotiated 2025-11-25, so with sessions), `tools/list` and tool calls to both upstreams, with a policy denial surfacing as an error in the client. The browser part was a script making the same requests: approving the consent page and typing an address into the fake sign-in. Two addresses with different rights saw different tool lists. The audit report at the top of this file is from that run.
+Not covered yet, and good first contributions if you try them:
 
-Later that day the aggregate address was put in front of two servers built with the official Python SDK, one with `mcp` 1.30.0 and one with `mcp` 2.4.0, and called with the clients of both versions, once, outside CI. The first attempt failed for the 2.4.0 client: it chose 2026-07-28, in which the tool list the aggregate built was not a valid result and the 1.30.0 server could not be asked at all. The aggregate was then limited to the revisions with sessions. After that, both clients listed the tools of both servers, called them, received progress notifications from both, and had a call denied by policy; the 2.4.0 client probed with `server/discover` and fell back to `initialize` as intended.
-
-Not tested:
-
-- Claude Code or Claude Desktop as clients.
-- The consent page in Firefox or Safari, or over https, where the cookies take the `__Host-` prefix.
-- Sign-in against Google itself. The `login` flow is tested against a fake OpenID Connect provider in this repository; the real consent screen, a real Workspace `hd` claim and Google's token endpoint have not been in the loop.
-- The aggregate address in front of MCP servers other than those two, or with a client other than the Python SDK's.
-- A real identity provider (Keycloak, Entra ID, Okta).
+- Sign-in against Google itself, end to end. [Try it with your Google account](#try-it-with-your-google-account) is the recipe.
+- Claude Code and Claude Desktop as clients.
+- The consent page in Firefox and Safari, and over https, where the cookies take the `__Host-` prefix.
+- Other identity providers in front (Keycloak, Entra ID, Okta), with `auth.jwks_url`.
+- MCP servers other than the Python SDK's behind the single address.
 - Credential rotation against a real service's rate limiting.
-- Tools that use `x-mcp-header` and `Mcp-Param-*` against a real SDK server. Forwarding of those headers is covered only by a unit test against the fake upstream.
-- Load.
-- More than one replica.
+- Tools that use `x-mcp-header` and `Mcp-Param-*` against a real SDK server.
+- Load, and more than one replica.
 
 ## Related projects
 
