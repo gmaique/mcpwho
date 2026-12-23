@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/gmaique/mcpwho/internal/audit"
@@ -48,6 +49,17 @@ func NewLogger(cfg config.Log) *slog.Logger {
 	return slog.New(slog.NewJSONHandler(os.Stderr, opts))
 }
 
+// Version is what the proxy reports about itself where it answers as an MCP
+// server. The command sets it to the build's version.
+var Version = "dev"
+
+func aggregateTimeout(cfg *config.Config) time.Duration {
+	if cfg.Aggregate == nil {
+		return 0
+	}
+	return cfg.Aggregate.Timeout
+}
+
 // New builds an App. It opens the audit log, so the caller must Close it.
 func New(cfg *config.Config, log *slog.Logger) (*App, error) {
 	routes := make([]*proxy.Route, 0, len(cfg.Upstreams))
@@ -57,6 +69,21 @@ func New(cfg *config.Config, log *slog.Logger) (*App, error) {
 			return nil, fmt.Errorf("app: upstream %q: %w", u.Name, err)
 		}
 		routes = append(routes, route)
+	}
+	if a := cfg.Aggregate; a != nil {
+		var members []*proxy.Route
+		for _, name := range a.Upstreams {
+			for _, route := range routes {
+				if route.Name == name {
+					members = append(members, route)
+				}
+			}
+		}
+		aggregate, err := proxy.NewAggregate(a.Name, a.Prefix, cfg.PublicURL, members, a.Separator, cfg.Auth.ExtraAudiences)
+		if err != nil {
+			return nil, fmt.Errorf("app: aggregate: %w", err)
+		}
+		routes = append(routes, aggregate)
 	}
 
 	var login *authserver.Server
@@ -113,6 +140,8 @@ func New(cfg *config.Config, log *slog.Logger) (*App, error) {
 		MaxRequestBytes:      cfg.Limits.MaxRequestBytes,
 		MaxInspectBytes:      cfg.Limits.MaxInspectBytes,
 		BodyReadTimeout:      cfg.Server.ReadTimeout,
+		AggregateTimeout:     aggregateTimeout(cfg),
+		ServerVersion:        Version,
 		LogArgumentValues:    cfg.Audit.LogArgumentValues,
 		Logger:               log,
 	})
@@ -147,7 +176,13 @@ func newLogin(cfg *config.Config, routes []*proxy.Route, log *slog.Logger) (*aut
 		Logger:          log,
 	}
 	for _, route := range routes {
-		opts.Resources[route.Resource] = route.Name
+		// The consent page shows this name. For an aggregate it lists what
+		// the person is granting access to.
+		name := route.Name
+		if members := route.MemberNames(); members != nil {
+			name += ": " + strings.Join(members, ", ")
+		}
+		opts.Resources[route.Resource] = name
 	}
 	if l.SigningKeyFile == "" {
 		log.Warn("login.signing_key_file is not set; access tokens stop being accepted when this process exits")

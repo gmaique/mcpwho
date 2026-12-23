@@ -55,6 +55,13 @@ upstreams:
         headers:
           X-Api-Key: ${METRICS_KEY_C}
 
+# One address, and one sign-in, for every upstream above:
+# https://mcp.example.com/mcp. A tool is published there under the upstream's
+# name, two underscores and its own name: grafana__search_dashboards. The
+# rules below still name the upstream and the tool's own name.
+aggregate:
+  prefix: /mcp
+
 audit:
   path: /var/log/mcpwho/audit.jsonl
 

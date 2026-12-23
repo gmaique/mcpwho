@@ -55,6 +55,9 @@ type Record struct {
 	Time      string `json:"time"`
 	RequestID string `json:"request_id"`
 	Upstream  string `json:"upstream"`
+	// Via names the aggregate endpoint the call arrived at, when it did not
+	// arrive at the upstream's own address.
+	Via string `json:"via,omitempty"`
 	// Credential names the upstream credential the call was sent with, when
 	// the upstream has a pool of named ones. It is a name, never a secret.
 	Credential string `json:"credential,omitempty"`

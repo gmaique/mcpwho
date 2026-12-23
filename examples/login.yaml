@@ -32,6 +32,19 @@ upstreams:
       - name: account-b
         headers: {X-Account: b}
 
+  # A second upstream, so the aggregate below has two to join. It is the
+  # same fake server under another name.
+  - name: sandbox
+    prefix: /mcp/sandbox
+    url: http://127.0.0.1:19101/mcp
+    headers:
+      Authorization: Bearer demo-upstream-token
+
+# One address and one sign-in for both: http://127.0.0.1:18080/mcp, where the
+# tools are demo__echo, sandbox__echo and so on.
+aggregate:
+  prefix: /mcp
+
 audit:
   path: mcpwho-login-demo-audit.jsonl
 

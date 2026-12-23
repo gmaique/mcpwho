@@ -412,3 +412,50 @@ func TestPolicyGroupsAreRead(t *testing.T) {
 		t.Errorf("rule groups = %v", got)
 	}
 }
+
+const aggregated = `
+public_url: https://mcp.example.com
+auth:
+  issuer: https://idp.example.com
+  jwks_url: https://idp.example.com/jwks
+upstreams:
+  - name: grafana
+    prefix: /mcp/grafana
+    url: http://127.0.0.1:9001/mcp
+  - name: metrics
+    prefix: /mcp/metrics
+    url: http://127.0.0.1:9002/mcp
+aggregate:
+  prefix: /mcp
+`
+
+func TestAggregate(t *testing.T) {
+	cfg, err := Parse([]byte(aggregated), env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := cfg.Aggregate
+	if a.Name != "all" || a.Separator != "__" || a.Timeout != 10*time.Second || strings.Join(a.Upstreams, ",") != "grafana,metrics" {
+		t.Errorf("defaults = %+v", a)
+	}
+
+	bad := map[string]string{
+		"no prefix":              strings.Replace(aggregated, "  prefix: /mcp\n", "  name: all\n", 1),
+		"prefix of an upstream":  strings.Replace(aggregated, "  prefix: /mcp\n", "  prefix: /mcp/grafana\n", 1),
+		"reserved prefix":        strings.Replace(aggregated, "  prefix: /mcp\n", "  prefix: /oauth\n", 1),
+		"name of an upstream":    aggregated + "  name: metrics\n",
+		"unknown upstream":       aggregated + "  upstreams: [grafana, nope]\n",
+		"upstream twice":         aggregated + "  upstreams: [grafana, grafana]\n",
+		"separator in a name":    strings.Replace(aggregated, "name: metrics", "name: team__metrics", 1),
+		"separator with a space": aggregated + "  separator: \"a b\"\n",
+		"negative timeout":       aggregated + "  timeout: -1s\n",
+	}
+	for name, doc := range bad {
+		if doc == aggregated {
+			t.Fatalf("%s: the replacement did not apply", name)
+		}
+		if _, err := Parse([]byte(doc), env(nil)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

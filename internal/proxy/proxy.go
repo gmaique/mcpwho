@@ -66,6 +66,11 @@ type Route struct {
 	MetadataURL string
 	Audiences   []string
 	Client      *http.Client
+	// members and separator are set on an aggregate route, which has no
+	// upstream of its own: it publishes the tools of its members, each under
+	// the member's name, the separator and the tool's own name.
+	members   []*Route
+	separator string
 }
 
 // NewRoute derives the resource identifier and metadata location of a route
@@ -129,6 +134,12 @@ type Options struct {
 	ScopesSupported      []string
 	MaxRequestBytes      int64
 	MaxInspectBytes      int
+	// AggregateTimeout bounds each upstream's part of a request the proxy
+	// answers for several of them, such as a tools/list on an aggregate.
+	AggregateTimeout time.Duration
+	// ServerVersion is what the proxy reports about itself where it answers
+	// as an MCP server.
+	ServerVersion string
 	// BodyReadTimeout bounds how long a client may take to send its request
 	// body. Zero means no bound.
 	BodyReadTimeout   time.Duration
@@ -164,6 +175,12 @@ func New(opts Options) (*Proxy, error) {
 	}
 	if opts.MaxInspectBytes <= 0 {
 		opts.MaxInspectBytes = 4 << 20
+	}
+	if opts.AggregateTimeout <= 0 {
+		opts.AggregateTimeout = 10 * time.Second
+	}
+	if opts.ServerVersion == "" {
+		opts.ServerVersion = "dev"
 	}
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.DiscardHandler)
@@ -368,6 +385,10 @@ func (p *Proxy) serveMCP(w http.ResponseWriter, r *http.Request, route *Route) {
 	if !ok {
 		return
 	}
+	if route.members != nil {
+		p.serveAggregate(c, r, body)
+		return
+	}
 	if !p.admit(c, r) {
 		return
 	}
@@ -520,6 +541,13 @@ func (p *Proxy) admit(c *call, r *http.Request) bool {
 	if c.msg.Method != mcp.MethodToolsCall {
 		return true
 	}
+	return p.admitTool(c)
+}
+
+// admitTool applies tool policy and the per-tool rate limit to a tools/call.
+// It reads the upstream and the tool from the call, which on an aggregate
+// are the member and the tool's own name, never the published one.
+func (p *Proxy) admitTool(c *call) bool {
 	if d := p.opts.Policy.CheckTool(c.id.Agent, c.id.User, c.route.Name, c.msg.Name); !d.Allowed {
 		// Answered with HTTP 200 and a JSON-RPC error: an HTTP 403 here would
 		// read as an OAuth scope problem and send clients into a pointless

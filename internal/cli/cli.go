@@ -111,6 +111,7 @@ func serve(args []string, stderr io.Writer) error {
 		return err
 	}
 	log := app.NewLogger(cfg.Log)
+	app.Version = Version
 	a, err := app.New(cfg, log)
 	if err != nil {
 		return err

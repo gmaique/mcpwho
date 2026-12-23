@@ -62,13 +62,22 @@ func (p *Proxy) forward(c *call, r *http.Request, body []byte) {
 	defer resp.Body.Close()
 
 	p.bindSession(c, resp)
+	p.relay(c, r, resp)
+}
 
+// relay sends the upstream's response to the client and reads the outcome
+// from it.
+func (p *Proxy) relay(c *call, r *http.Request, resp *http.Response) {
 	header := c.out.Header()
 	for name, values := range resp.Header {
 		header[name] = values
 	}
 	for _, name := range hopByHopHeaders {
 		header.Del(name)
+	}
+	if c.rec.Via != "" {
+		// The session with the upstream is the proxy's, not the client's.
+		header.Del(mcp.HeaderSessionID)
 	}
 
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))

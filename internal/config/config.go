@@ -40,13 +40,16 @@ type Config struct {
 	Login          *Login         `yaml:"login"`
 	IdentityHeader IdentityHeader `yaml:"identity_header"`
 	Upstreams      []Upstream     `yaml:"upstreams"`
-	Audit          Audit          `yaml:"audit"`
-	Policy         Policy         `yaml:"policy"`
-	Sessions       Sessions       `yaml:"sessions"`
-	Limits         Limits         `yaml:"limits"`
-	Metrics        Metrics        `yaml:"metrics"`
-	Server         Server         `yaml:"server"`
-	Log            Log            `yaml:"log"`
+	// Aggregate, when set, publishes the tools of several upstreams at one
+	// more address, with one sign-in for all of them.
+	Aggregate *Aggregate `yaml:"aggregate"`
+	Audit     Audit      `yaml:"audit"`
+	Policy    Policy     `yaml:"policy"`
+	Sessions  Sessions   `yaml:"sessions"`
+	Limits    Limits     `yaml:"limits"`
+	Metrics   Metrics    `yaml:"metrics"`
+	Server    Server     `yaml:"server"`
+	Log       Log        `yaml:"log"`
 }
 
 // Auth configures token validation.
@@ -123,6 +126,22 @@ type IdentityHeader struct {
 }
 
 // Upstream is one MCP server behind the proxy.
+// Aggregate is one address for the tools of several upstreams. A tool is
+// published there as <upstream><separator><tool>; policy, rate limits and
+// the audit log keep working on the upstream and the tool's own name.
+type Aggregate struct {
+	// Name identifies the aggregate in the audit log and on the consent page.
+	Name   string `yaml:"name"`
+	Prefix string `yaml:"prefix"`
+	// Upstreams are the names of the upstreams behind it; all of them when
+	// empty.
+	Upstreams []string `yaml:"upstreams"`
+	Separator string   `yaml:"separator"`
+	// Timeout bounds each upstream's part of a tools/list, and the handshake
+	// that opens a session on an upstream.
+	Timeout time.Duration `yaml:"timeout"`
+}
+
 type Upstream struct {
 	Name   string `yaml:"name"`
 	Prefix string `yaml:"prefix"`
@@ -315,6 +334,20 @@ func (c *Config) applyDefaults() {
 		c.Listen = ":8080"
 	}
 	c.PublicURL = strings.TrimRight(c.PublicURL, "/")
+	if a := c.Aggregate; a != nil {
+		if a.Name == "" {
+			a.Name = "all"
+		}
+		if a.Separator == "" {
+			a.Separator = "__"
+		}
+		if len(a.Upstreams) == 0 {
+			for _, u := range c.Upstreams {
+				a.Upstreams = append(a.Upstreams, u.Name)
+			}
+		}
+		def(&a.Timeout, 10*time.Second)
+	}
 	if c.Login != nil {
 		if c.Login.Provider == "" {
 			c.Login.Provider = "google"
@@ -509,6 +542,43 @@ func (c *Config) validate() error {
 					add("upstreams[%d].credentials[%d]: set bearer_token or an Authorization header, not both", i, j)
 				}
 			}
+		}
+	}
+
+	if a := c.Aggregate; a != nil {
+		if !credentialName.MatchString(a.Name) {
+			add("aggregate.name: letters, digits, dot, dash and underscore only")
+		}
+		if names[a.Name] {
+			add("aggregate.name: %q is the name of an upstream", a.Name)
+		}
+		if !strings.HasPrefix(a.Prefix, "/") {
+			add("aggregate.prefix: must start with /")
+		}
+		if strings.HasPrefix(a.Prefix, "/.well-known") || a.Prefix == "/metrics" || a.Prefix == "/healthz" ||
+			a.Prefix == "/oauth" || strings.HasPrefix(a.Prefix, "/oauth/") {
+			add("aggregate.prefix: %q is reserved", a.Prefix)
+		}
+		if prefixes[a.Prefix] {
+			add("aggregate.prefix: %q is the prefix of an upstream", a.Prefix)
+		}
+		if !credentialName.MatchString(a.Separator) {
+			add("aggregate.separator: letters, digits, dot, dash and underscore only")
+		}
+		if a.Timeout < 0 {
+			add("aggregate.timeout: must not be negative")
+		}
+		members := map[string]bool{}
+		for i, name := range a.Upstreams {
+			switch {
+			case !names[name]:
+				add("aggregate.upstreams[%d]: no upstream is named %q", i, name)
+			case members[name]:
+				add("aggregate.upstreams[%d]: %q is listed twice", i, name)
+			case a.Separator != "" && strings.Contains(name, a.Separator):
+				add("aggregate.upstreams[%d]: the name %q contains the separator %q", i, name, a.Separator)
+			}
+			members[name] = true
 		}
 	}
 
