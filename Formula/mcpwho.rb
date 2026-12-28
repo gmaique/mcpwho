@@ -9,28 +9,28 @@
 class Mcpwho < Formula
   desc "Small MCP gateway: Google sign-in, tool policy, credential pools, audit log"
   homepage "https://github.com/gmaique/mcpwho"
-  version "0.2.0"
+  version "0.3.0"
   license "MIT"
 
   on_macos do
     on_arm do
       url "https://github.com/gmaique/mcpwho/releases/download/v#{version}/mcpwho_#{version}_darwin_arm64.tar.gz"
-      sha256 "308f8fd2842c441932765c54313fff65f7d708c8e81b7b716687376bb7ed6518"
+      sha256 "fe0736cd765c91b7974260438b7841379cd8ac7498c621116bc2459eb01c0bcc"
     end
     on_intel do
       url "https://github.com/gmaique/mcpwho/releases/download/v#{version}/mcpwho_#{version}_darwin_amd64.tar.gz"
-      sha256 "11e7b02ab22a6970ef0ac6e8ae4a666312db629e7ba7beb3579455e2e05d6266"
+      sha256 "4f2227f99081829028eee3547d41e52f6990e4376af5e69ba88869cb1e6d3c31"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/gmaique/mcpwho/releases/download/v#{version}/mcpwho_#{version}_linux_arm64.tar.gz"
-      sha256 "3868bc9595f9ac916d3ce41d4908da4a093cdd4aa5b69151f394b580704c3ca8"
+      sha256 "548d8616e65b8a875bf78d7bbb501d830974c96621749937c24bda0d3b7fcae8"
     end
     on_intel do
       url "https://github.com/gmaique/mcpwho/releases/download/v#{version}/mcpwho_#{version}_linux_amd64.tar.gz"
-      sha256 "ac4891fd9a464881a22e7a005220b8e815e746f4e96ac923ea54281fafb2dabf"
+      sha256 "9826cafe03fb8186c3bf92bbd3e74d7e70e14d10683ffb7aee084d97a2508dfa"
     end
   end
 
