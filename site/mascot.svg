@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 360" role="img" aria-label="mcpwho mascot: an owl holding an identity badge">
+  <!-- feet -->
+  <g fill="#e3b877"><ellipse cx="128" cy="322" rx="26" ry="11"/><ellipse cx="192" cy="322" rx="26" ry="11"/></g>
+  <!-- ear tufts -->
+  <path d="M78 96 L64 30 L128 70 Z" fill="#5fb39a"/>
+  <path d="M242 96 L256 30 L192 70 Z" fill="#5fb39a"/>
+  <!-- body -->
+  <path d="M160 48 C232 48 272 104 272 190 C272 268 226 322 160 322 C94 322 48 268 48 190 C48 104 88 48 160 48 Z" fill="#a9dcc4"/>
+  <!-- belly -->
+  <path d="M160 176 C204 176 228 208 228 248 C228 288 198 312 160 312 C122 312 92 288 92 248 C92 208 116 176 160 176 Z" fill="#f1fbf6"/>
+  <g fill="none" stroke="#c4e9d8" stroke-width="5" stroke-linecap="round">
+    <path d="M124 218 q9 9 18 0"/><path d="M178 218 q9 9 18 0"/>
+    <path d="M110 250 q9 9 18 0"/><path d="M151 250 q9 9 18 0"/><path d="M192 250 q9 9 18 0"/>
+  </g>
+  <!-- wings -->
+  <path d="M52 170 C34 214 44 262 78 286 C70 246 70 206 78 170 Z" fill="#5fb39a"/>
+  <path d="M268 170 C286 214 276 262 242 286 C250 246 250 206 242 170 Z" fill="#5fb39a"/>
+  <!-- eye discs -->
+  <circle cx="116" cy="134" r="46" fill="#ffffff"/><circle cx="204" cy="134" r="46" fill="#ffffff"/>
+  <circle cx="116" cy="134" r="46" fill="none" stroke="#5fb39a" stroke-width="6"/><circle cx="204" cy="134" r="46" fill="none" stroke="#5fb39a" stroke-width="6"/>
+  <!-- pupils -->
+  <circle cx="122" cy="138" r="21" fill="#0f4c4a"/><circle cx="198" cy="138" r="21" fill="#0f4c4a"/>
+  <circle cx="129" cy="130" r="7" fill="#ffffff"/><circle cx="205" cy="130" r="7" fill="#ffffff"/>
+  <!-- beak -->
+  <path d="M160 150 L174 172 L160 190 L146 172 Z" fill="#eec27a"/>
+  <!-- badge with lanyard -->
+  <path d="M132 196 L160 226 L188 196" fill="none" stroke="#0f4c4a" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <g transform="rotate(-6 160 262)">
+    <rect x="124" y="226" width="72" height="84" rx="10" fill="#ffffff" stroke="#0f4c4a" stroke-width="5"/>
+    <rect x="150" y="220" width="20" height="12" rx="4" fill="#0f4c4a"/>
+    <circle cx="160" cy="256" r="13" fill="#f2b84b"/>
+    <path d="M154 256 l4.5 5 l8 -9" fill="none" stroke="#0f4c4a" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="138" y="278" width="44" height="6" rx="3" fill="#8c959f"/>
+    <rect x="146" y="291" width="28" height="6" rx="3" fill="#d0d7de"/>
+  </g>
+</svg>
