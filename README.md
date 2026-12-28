@@ -21,6 +21,10 @@ What a team gets:
 - **Account rotation.** An upstream can have several credentials, used in turn, so one account's rate limit is not the team's.
 - **An audit trail.** Every call is recorded with the person, the client, the tool, the decision, the outcome and the credential that served it, in a hash-chained log.
 
+![Recording of a sign-in through mcpwho. A test client page offers to connect; mcpwho's consent page names the application, where the browser will be sent and what it will access; the stand-in sign-in page takes alice@example.com; back in the client, alice sees 10 tools from two servers, two calls succeed and delete_record is refused. Signing in again as bruno@example.com shows 6 tools.](docs/signin.gif)
+
+Recorded against [`docker compose up`](#try-it-in-one-command). The consent page is mcpwho's; the sign-in page is the stand-in for Google that the trial uses; the first and last pages are a test client written for the recording. The two people see different tools because the policy puts them in different groups.
+
 It is one Go binary and one YAML file. There is no database and no web interface to run, and it has no integrations of its own: it stands in front of the MCP servers you already have.
 
 ```sh
