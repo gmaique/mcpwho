@@ -29,6 +29,7 @@ const usage = `mcpwho - identity-attributing reverse proxy for MCP servers
 
 Usage:
   mcpwho init [--output FILE] [--public-url URL] [--allow DOMAIN|EMAIL]... [--upstream NAME=URL[,TOKEN_ENV_VAR]]...
+              [--aggregate yes|no] [--audit FILE]
   mcpwho serve --config FILE
   mcpwho audit verify FILE [--expect-head HASH] [--expect-records N]
   mcpwho audit report FILE [--agent GLOB] [--user GLOB] [--tool GLOB] [--since DURATION|RFC3339]

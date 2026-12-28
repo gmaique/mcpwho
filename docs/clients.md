@@ -60,6 +60,7 @@ async with Client("http://localhost:18080/mcp", auth=OAuthClientProvider(...)) a
 - **The address must match `public_url` exactly.** `localhost` and `127.0.0.1` are different origins: a token issued for one is refused at the other.
 - **Clients that do not register themselves.** mcpwho accepts dynamic client registration (RFC 7591) and Client ID Metadata Documents. A client that supports neither needs a `client_id` created for it by hand, which mcpwho does not offer.
 - **A browser-based client.** Requests that carry an `Origin` header are refused unless the origin is listed in `allowed_origins`.
+- **A client that speaks only the stateless revision (2026-07-28).** The single address answers the session revisions (2025-03-26 to 2025-11-25); a client is told so and is expected to fall back to `initialize`. One server's own address, such as `/mcp/grafana`, speaks both.
 - **Two replicas.** A sign-in started on one process cannot be finished on another; see "State is per process" in the README.
 
 ## What has been run

@@ -143,7 +143,7 @@ To put it in front of a real server, run `mcpwho init` (or copy [`mcpwho.example
 docker run --rm -p 8080:8080 -v "$PWD/mcpwho.yaml:/etc/mcpwho/mcpwho.yaml:ro" ghcr.io/gmaique/mcpwho
 ```
 
-The container runs as a non-root user. Its working directory, `/var/lib/mcpwho`, is writable by that user, and a named volume mounted there keeps the audit log and `login.state_file` across restarts. A bind mount from the host has to be writable by uid 65532.
+Pass the variables the file refers to with `-e NAME`, and make sure `listen` is not a loopback address: inside a container that is unreachable from the host. The container runs as a non-root user, so the configuration file has to be readable by others. Its working directory, `/var/lib/mcpwho`, is writable by that user, and a named volume mounted there keeps the audit log and `login.state_file` across restarts. A bind mount from the host has to be writable by uid 65532.
 
 ## Sign-in with Google
 

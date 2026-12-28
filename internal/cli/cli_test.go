@@ -339,7 +339,7 @@ func TestInitAsksForWhatIsMissingAndWritesALoadableFile(t *testing.T) {
 			t.Errorf("next steps lack %q:\n%s", want, stdout)
 		}
 	}
-	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o644 {
 		t.Errorf("file mode: %v %v", info.Mode(), err)
 	}
 }
@@ -362,6 +362,9 @@ func TestInitFromFlagsAlone(t *testing.T) {
 		t.Errorf("login: %+v", cfg.Login)
 	}
 	raw, _ := os.ReadFile(path)
+	if !strings.Contains(string(raw), `use ":18080"`) {
+		t.Errorf("no hint about listening beyond this machine:\n%s", raw)
+	}
 	if !strings.Contains(string(raw), "bearer_token: ${TICKETS_TOKEN}") {
 		t.Errorf("token variable not referenced:\n%s", raw)
 	}

@@ -47,7 +47,8 @@ func (l *listFlag) Set(v string) error { *l = append(*l, v); return nil }
 
 // initCommand writes a starting configuration. Every answer can be given as
 // a flag; the ones that are missing are asked on stdin. Secrets are never
-// asked for: the file refers to environment variables.
+// asked for: the file refers to environment variables, which is also why it
+// can be written readable by others (a container user has to read it).
 func initCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	fs := newFlagSet("init", stderr)
 	output := fs.String("output", "mcpwho.yaml", "file to write; never overwritten")
@@ -114,7 +115,7 @@ func initCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) error
 	if _, err := config.Parse([]byte(doc), func(string) (string, bool) { return "placeholder-placeholder-placeholder", true }); err != nil {
 		return fmt.Errorf("the generated configuration is not valid, which is a bug in mcpwho: %w", err)
 	}
-	f, err := os.OpenFile(*output, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := os.OpenFile(*output, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return err
 	}
@@ -349,7 +350,11 @@ func renderConfig(a initAnswers) string {
 
 	p("# Written by \"mcpwho init\". Every key, with its default, is described in\n")
 	p("# mcpwho.example.yaml. Secrets are read from the environment (${NAME}).\n\n")
-	p("listen: %s\n", strconv.Quote(listenAddress(a.publicURL)))
+	listen := listenAddress(a.publicURL)
+	if strings.HasPrefix(listen, "127.0.0.1:") {
+		p("# This machine only. In a container, or to serve other machines, use %s.\n", strconv.Quote(strings.TrimPrefix(listen, "127.0.0.1")))
+	}
+	p("listen: %s\n", strconv.Quote(listen))
 	p("# The address clients use. Each MCP server's address is this plus its prefix.\n")
 	p("public_url: %s\n\n", strconv.Quote(a.publicURL))
 
