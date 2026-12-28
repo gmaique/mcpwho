@@ -1,0 +1,56 @@
+# The configuration compose.google.yaml runs: the same as mcpwho.yaml next to
+# it, with Google itself for the sign-in instead of the stand-in. See "Try it
+# with your Google account" in the README. The MCP server is still the
+# stand-in (examples/fakemcp).
+#
+# Needs an OAuth client of type "Web application" in a Google Cloud project,
+# with http://localhost:18080/oauth/callback as an authorized redirect URI;
+# Google accepts plain http there for localhost.
+
+listen: ":18080"
+public_url: http://localhost:18080
+
+login:
+  provider: google
+  client_id: ${GOOGLE_CLIENT_ID}
+  client_secret: ${GOOGLE_CLIENT_SECRET}
+  # One address. For a whole Google Workspace organization use
+  # allowed_domains: [your-company.com] instead.
+  allowed_emails: ["${MCPWHO_ALLOWED_EMAIL}"]
+  # Kept in the volume, so a restart does not sign everybody out.
+  state_file: /var/lib/mcpwho/state.json
+
+auth:
+  required_scopes: [mcp:call]
+  scopes_supported: [mcp:call]
+
+upstreams:
+  - name: demo
+    prefix: /mcp/demo
+    url: http://fakemcp:19101/mcp
+    headers:
+      Authorization: Bearer demo-upstream-token
+    credentials:
+      - name: account-a
+        headers: {X-Account: a}
+      - name: account-b
+        headers: {X-Account: b}
+  - name: sandbox
+    prefix: /mcp/sandbox
+    url: http://fakemcp:19101/mcp
+    headers:
+      Authorization: Bearer demo-upstream-token
+
+aggregate:
+  prefix: /mcp
+
+audit:
+  path: /var/lib/mcpwho/audit.jsonl
+
+policy:
+  default: deny
+  rules:
+    - users: ["*"]
+      allow: ["*"]
+    - agents: ["*"]
+      deny: ["delete_*"]

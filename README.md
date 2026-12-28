@@ -255,6 +255,12 @@ The same trial with Google itself instead of the stand-in.
 
 Any account other than the one in `MCPWHO_ALLOWED_EMAIL` ends on the refusal page. `mcpwho audit report mcpwho-google-local-audit.jsonl` then shows the calls under your address.
 
+With Docker instead of Go, the same three variables and one more Compose file do it; [`examples/compose/google.yaml`](examples/compose/google.yaml) is the configuration it runs:
+
+```sh
+docker compose -f compose.yaml -f compose.google.yaml up --build
+```
+
 ## Demo output
 
 This is the unedited output of `make demo` (`examples/demo.sh`). Request ids, hashes and timings change on every run.
@@ -679,6 +685,8 @@ Canonical JSON here means: keys sorted, no whitespace, no HTML escaping, number 
 
 Response bodies are never recorded. Argument values are not recorded unless enabled.
 
+The log is one local file. To have it in Loki, Datadog or wherever your other logs are, tail it with a log collector: [docs/log-shipping.md](docs/log-shipping.md) has a working example with Vector and Loki, and shows that the copy verifies like the file.
+
 ### Commands
 
 ```text
@@ -792,7 +800,7 @@ What it does not do, and what to know before relying on it:
 
 **No TLS.** mcpwho listens on plain HTTP and expects TLS to be terminated in front of it. MCP endpoints and the resource metadata send no CORS headers and do not answer preflight requests (only the `login` endpoints for metadata, registration and tokens do), so listing an origin in `allowed_origins` stops mcpwho from refusing that origin but does not by itself make a cross-origin browser client work; browser-based clients also cannot fetch the resource metadata cross-origin. Resource metadata exists only at each route's own path; there is no document at the bare `/.well-known/oauth-protected-resource` unless a route is published at `/`.
 
-**Not measured.** There are no benchmarks. The proxy parses every request body and, for JSON responses, reads the whole response before sending it; the cost of that has not been quantified.
+**Measured on one machine only.** The proxy parses every request body and, for JSON responses, reads the whole response before sending it. [What it adds to a call](#what-it-adds-to-a-call) and [docs/load.md](docs/load.md) put numbers on that for one process on a laptop, with an upstream that answers at once; there are no figures for large responses, long streams or a real deployment.
 
 **Compatibility is what was verified.** See [Compatibility and testing](#compatibility-and-testing) for the clients and servers mcpwho has been run with.
 
@@ -810,6 +818,9 @@ Beyond CI, these were verified by hand with real clients and servers:
 | One address for several servers | Two servers built with the official Python SDK (1.30.0 and 2.4.0), clients of both versions | Merged tool list, calls to both servers, progress notifications, policy denials; the 2.4.0 client probes with `server/discover` and falls back to `initialize` |
 | The Compose file | `docker compose up --build`, then the OAuth client of the official Python SDK (`mcp` 2.4.0) at the single address | Sign-in across the container boundary (browser-facing and container-facing addresses of the identity provider), 10 tools for one person and 6 for another, a denied call, the audit report read inside the container, the log intact after a restart |
 | Google's endpoints | Google's published discovery document and signing keys | The default endpoints match and the keys load |
+| The Compose file with Google | `compose.google.yaml` with placeholder credentials | The stack starts and approving the consent page redirects to `accounts.google.com` with the configured client and callback; the sign-in at Google itself was not done |
+| Load | `examples/loadtest`: 100, 500 and 1,000 people, each signed in through the whole flow, on one laptop | Latency and failures at one call per second each and at saturation, and the audit chain afterwards; see [docs/load.md](docs/load.md) |
+| The audit log copied elsewhere | `compose.logs.yaml`: Vector tailing the file into Loki | The records read back from Loki verify with the same count and head hash as the file; see [docs/log-shipping.md](docs/log-shipping.md) |
 
 Not covered yet, and good first contributions if you try them:
 
@@ -820,7 +831,7 @@ Not covered yet, and good first contributions if you try them:
 - MCP servers other than the Python SDK's behind the single address.
 - Credential rotation against a real service's rate limiting.
 - Tools that use `x-mcp-header` and `Mcp-Param-*` against a real SDK server.
-- Load, and more than one replica.
+- More than one replica, which the per-process state rules out today.
 
 ### What it adds to a call
 
@@ -831,6 +842,8 @@ go test ./internal/proxy -run '^$' -bench ToolsCall -benchtime 5s
 ```
 
 It is one client with no concurrency, so it is a figure for latency and not for throughput.
+
+For many people at once there is [docs/load.md](docs/load.md): with 1,000 people signed in and each calling once per second, on the same laptop that also ran the load generator and the upstream, the 99th percentile was 19 ms and no call failed; with no pause between calls one process answered between 10 and 16 thousand calls per second. That is one process. It is not evidence that mcpwho scales out, which it does not: see "State is per process" above.
 
 ## Related projects
 
@@ -869,8 +882,11 @@ internal/config       YAML configuration
 internal/app          wiring and server lifecycle
 internal/cli          commands
 internal/testserver   fake MCP server used by tests and the demo
-examples/             demo configurations, script, fake MCP server and fake sign-in
+examples/             demo configurations, script, fake MCP server, fake sign-in and the load test
 compose.yaml          the one-command trial
+compose.google.yaml   the same with Google for the sign-in
+compose.logs.yaml     the same with the audit log copied to Loki
+docs/                 design notes, client setup, load figures, log shipping
 ```
 
 ## License

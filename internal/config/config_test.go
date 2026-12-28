@@ -223,7 +223,7 @@ func TestShippedConfigurations(t *testing.T) {
 		"METRICS_KEY_A": "a", "METRICS_KEY_B": "b", "METRICS_KEY_C": "c",
 		"MCPWHO_ALLOWED_EMAIL": "someone@example.com",
 	})
-	for _, path := range []string{"../../examples/mcpwho.yaml", "../../mcpwho.example.yaml", "../../examples/team.yaml", "../../examples/login.yaml", "../../examples/google-local.yaml", "../../examples/compose/mcpwho.yaml"} {
+	for _, path := range []string{"../../examples/mcpwho.yaml", "../../mcpwho.example.yaml", "../../examples/team.yaml", "../../examples/login.yaml", "../../examples/google-local.yaml", "../../examples/compose/mcpwho.yaml", "../../examples/compose/google.yaml"} {
 		t.Run(path, func(t *testing.T) {
 			data, err := os.ReadFile(path)
 			if err != nil {

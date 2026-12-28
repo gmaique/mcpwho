@@ -1,0 +1,17 @@
+# Adds sign-in with Google itself to compose.yaml, in place of the stand-in:
+#
+#   export GOOGLE_CLIENT_ID=...  GOOGLE_CLIENT_SECRET=...
+#   export MCPWHO_ALLOWED_EMAIL=you@example.com
+#   docker compose -f compose.yaml -f compose.google.yaml up --build
+#
+# See "Try it with your Google account" in the README for the OAuth client
+# to create first. The stand-in sign-in still starts but is not used.
+
+services:
+  mcpwho:
+    environment:
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:?create an OAuth client and export GOOGLE_CLIENT_ID}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:?export GOOGLE_CLIENT_SECRET}
+      MCPWHO_ALLOWED_EMAIL: ${MCPWHO_ALLOWED_EMAIL:?export MCPWHO_ALLOWED_EMAIL, the address allowed to sign in}
+    volumes:
+      - ./examples/compose/google.yaml:/etc/mcpwho/mcpwho.yaml:ro

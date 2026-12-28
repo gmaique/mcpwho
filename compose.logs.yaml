@@ -1,0 +1,22 @@
+# Adds a copy of the audit log outside the mcpwho container to compose.yaml:
+# Vector tails the file and sends every record to Loki.
+#
+#   docker compose -f compose.yaml -f compose.logs.yaml up --build
+#
+# See docs/log-shipping.md. Loki is published on 127.0.0.1 only and has no
+# authentication here; it is for trying the setup, not for keeping records.
+
+services:
+  loki:
+    image: grafana/loki:3.5.0
+    command: ["-config.file=/etc/loki/local-config.yaml"]
+    ports:
+      - "127.0.0.1:3100:3100"
+
+  vector:
+    image: timberio/vector:0.47.0-alpine
+    command: ["--config", "/etc/vector/vector.yaml"]
+    volumes:
+      - ./examples/compose/vector.yaml:/etc/vector/vector.yaml:ro
+      - state:/var/lib/mcpwho:ro
+    depends_on: [mcpwho, loki]

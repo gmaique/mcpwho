@@ -308,8 +308,11 @@ func newRoute(cfg *config.Config, u config.Upstream) (*proxy.Route, error) {
 			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 			TLSHandshakeTimeout:   10 * time.Second,
 			ResponseHeaderTimeout: u.ResponseHeaderTimeout,
-			MaxIdleConnsPerHost:   32,
-			IdleConnTimeout:       90 * time.Second,
+			// Enough to keep the connections of a burst instead of closing
+			// and reopening them: with a small pool, a thousand calls in
+			// flight churn through local ports until none is left.
+			MaxIdleConnsPerHost: 1024,
+			IdleConnTimeout:     90 * time.Second,
 			// The proxy reads response bodies, so it must receive them
 			// uncompressed.
 			DisableCompression: true,

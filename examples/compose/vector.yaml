@@ -1,0 +1,24 @@
+# Vector reads the audit log as mcpwho writes it and sends each line to Loki
+# unchanged, so the copy can be verified like the file. Used by
+# compose.logs.yaml; see docs/log-shipping.md.
+
+data_dir: /var/lib/vector
+
+sources:
+  audit:
+    type: file
+    include: [/var/lib/mcpwho/audit.jsonl]
+    read_from: beginning
+
+sinks:
+  loki:
+    type: loki
+    inputs: [audit]
+    endpoint: http://loki:3100
+    # The line as written, not re-encoded: the hash chain is over these bytes'
+    # JSON, and number literals must arrive as they were.
+    encoding:
+      codec: raw_message
+    labels:
+      app: mcpwho
+      log: audit
