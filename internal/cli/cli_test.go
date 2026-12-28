@@ -265,3 +265,154 @@ func TestTokenMintForTheAggregate(t *testing.T) {
 		t.Error("an unknown name was accepted")
 	}
 }
+
+func runInput(input string, args ...string) (code int, stdout, stderr string) {
+	var out, errOut bytes.Buffer
+	code = RunWithInput(args, strings.NewReader(input), &out, &errOut)
+	return code, out.String(), errOut.String()
+}
+
+// loadGenerated parses a file written by init the way serve would, with
+// every referenced variable set.
+func loadGenerated(t *testing.T, path string) *config.Config {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Parse(data, func(string) (string, bool) { return "0123456789abcdef0123456789abcdef", true })
+	if err != nil {
+		t.Fatalf("generated configuration does not load: %v\n%s", err, data)
+	}
+	return cfg
+}
+
+func TestInitAsksForWhatIsMissingAndWritesALoadableFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mcpwho.yaml")
+	answers := strings.Join([]string{
+		"https://mcp.example.com/", // public URL, with a slash to trim
+		"Example.com, Ana@Partner.org",
+		"grafana", "https://grafana.internal/mcp", "", // default token variable
+		"bad name", // refused, asked again
+		"docs", "http://docs.internal:9000/mcp", "none",
+		"", // end of the list
+		"", // aggregate: default yes
+		"", // audit: default
+	}, "\n") + "\n"
+	code, stdout, stderr := runInput(answers, "init", "--output", path)
+	if code != 0 {
+		t.Fatalf("exit %d: %s\n%s", code, stderr, stdout)
+	}
+	cfg := loadGenerated(t, path)
+
+	if cfg.PublicURL != "https://mcp.example.com" || cfg.Listen != ":8080" {
+		t.Errorf("public_url %q, listen %q", cfg.PublicURL, cfg.Listen)
+	}
+	if cfg.Login == nil || len(cfg.Login.AllowedDomains) != 1 || cfg.Login.AllowedDomains[0] != "example.com" ||
+		len(cfg.Login.AllowedEmails) != 1 || cfg.Login.AllowedEmails[0] != "ana@partner.org" {
+		t.Errorf("login: %+v", cfg.Login)
+	}
+	if len(cfg.Upstreams) != 2 {
+		t.Fatalf("upstreams: %+v", cfg.Upstreams)
+	}
+	if up := cfg.Upstreams[0]; up.Name != "grafana" || up.Prefix != "/mcp/grafana" || up.URL != "https://grafana.internal/mcp" || up.BearerToken == "" {
+		t.Errorf("first upstream: %+v", up)
+	}
+	if up := cfg.Upstreams[1]; up.Name != "docs" || up.BearerToken != "" {
+		t.Errorf("second upstream: %+v", up)
+	}
+	if cfg.Aggregate == nil || cfg.Aggregate.Prefix != "/mcp" {
+		t.Errorf("aggregate: %+v", cfg.Aggregate)
+	}
+	if cfg.Audit.Path != "mcpwho-audit.jsonl" || cfg.Policy.Default != "deny" {
+		t.Errorf("audit %q, policy default %q", cfg.Audit.Path, cfg.Policy.Default)
+	}
+
+	raw, _ := os.ReadFile(path)
+	for _, want := range []string{"${GOOGLE_CLIENT_SECRET}", "${GRAFANA_MCP_TOKEN}", "https://mcp.example.com/oauth/callback"} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("file lacks %q", want)
+		}
+	}
+	for _, want := range []string{"export GRAFANA_MCP_TOKEN=", "https://mcp.example.com/oauth/callback", "mcpwho serve --config " + path, "https://mcp.example.com/mcp/docs"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("next steps lack %q:\n%s", want, stdout)
+		}
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("file mode: %v %v", info.Mode(), err)
+	}
+}
+
+func TestInitFromFlagsAlone(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "out.yaml")
+	code, _, stderr := runInput("", "init", "--output", path, "--public-url", "http://localhost:18080",
+		"--allow", "ana@example.com", "--upstream", "tickets=http://127.0.0.1:9000/mcp,TICKETS_TOKEN", "--audit", "/var/log/a.jsonl")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+	cfg := loadGenerated(t, path)
+	if cfg.Listen != "127.0.0.1:18080" {
+		t.Errorf("listen %q: a localhost address should not be opened to the network", cfg.Listen)
+	}
+	if cfg.Aggregate != nil {
+		t.Error("one upstream needs no aggregate address")
+	}
+	if len(cfg.Login.AllowedDomains) != 0 || cfg.Login.AllowedEmails[0] != "ana@example.com" {
+		t.Errorf("login: %+v", cfg.Login)
+	}
+	raw, _ := os.ReadFile(path)
+	if !strings.Contains(string(raw), "bearer_token: ${TICKETS_TOKEN}") {
+		t.Errorf("token variable not referenced:\n%s", raw)
+	}
+}
+
+func TestInitAggregateCanBeDeclined(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "out.yaml")
+	code, _, stderr := runInput("", "init", "--output", path, "--public-url", "https://mcp.example.com", "--allow", "example.com",
+		"--upstream", "a=https://a.example/mcp", "--upstream", "b=https://b.example/mcp", "--aggregate", "no", "--audit", "audit.jsonl")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+	if cfg := loadGenerated(t, path); cfg.Aggregate != nil {
+		t.Errorf("aggregate written though declined: %+v", cfg.Aggregate)
+	}
+}
+
+func TestInitRefusals(t *testing.T) {
+	dir := t.TempDir()
+	existing := writeFile(t, "mcpwho.yaml", "keep me")
+	base := []string{"--public-url", "https://mcp.example.com", "--allow", "example.com", "--audit", "a.jsonl"}
+	tests := []struct {
+		name  string
+		args  []string
+		input string
+		want  string
+	}{
+		{"existing file", append([]string{"init", "--output", existing, "--upstream", "a=https://a.example/mcp"}, base...), "", "already exists"},
+		{"public url with a path", []string{"init", "--output", filepath.Join(dir, "1.yaml"), "--public-url", "https://mcp.example.com/mcp"}, "", "without a path"},
+		{"nobody allowed", []string{"init", "--output", filepath.Join(dir, "2.yaml"), "--public-url", "https://mcp.example.com", "--allow", "not a domain"}, "", "neither a domain"},
+		{"malformed upstream", append([]string{"init", "--output", filepath.Join(dir, "3.yaml"), "--upstream", "a"}, base...), "", "NAME=URL"},
+		{"upstream twice", append([]string{"init", "--output", filepath.Join(dir, "4.yaml"), "--upstream", "a=https://a.example/mcp", "--upstream", "a=https://b.example/mcp"}, base...), "", "listed twice"},
+		{"name with the separator", append([]string{"init", "--output", filepath.Join(dir, "5.yaml"), "--upstream", "a__b=https://a.example/mcp"}, base...), "", "separates"},
+		{"token variable that is a secret", append([]string{"init", "--output", filepath.Join(dir, "6.yaml"), "--upstream", "a=https://a.example/mcp,s3cr3t-value!"}, base...), "", "environment variable"},
+		{"input ends early", []string{"init", "--output", filepath.Join(dir, "7.yaml")}, "https://mcp.example.com\n", "no answer"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			code, stdout, stderr := runInput(tt.input, tt.args...)
+			if code == 0 {
+				t.Fatalf("accepted:\n%s", stdout)
+			}
+			if !strings.Contains(stderr, tt.want) {
+				t.Errorf("stderr %q lacks %q", stderr, tt.want)
+			}
+		})
+	}
+	if data, _ := os.ReadFile(existing); string(data) != "keep me" {
+		t.Errorf("existing file was changed: %q", data)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Errorf("refused runs left files behind: %v", entries)
+	}
+}

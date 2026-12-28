@@ -57,6 +57,29 @@ There are larger MCP gateways: agentgateway (a Linux Foundation project), IBM Co
 - Exposes Prometheus metrics. The user is never a metric label.
 - For clients on older revisions (2025-06-18, 2025-11-25), binds each `Mcp-Session-Id` to the identity that created it, so a session id cannot be used by anyone else.
 
+## Try it in one command
+
+With Docker and nothing else installed:
+
+```sh
+git clone https://github.com/gmaique/mcpwho && cd mcpwho
+docker compose up --build
+```
+
+That starts mcpwho with sign-in turned on, in front of two MCP servers, with stand-ins from this repository for the servers and for Google. Add `http://localhost:18080/mcp` to an MCP client as an HTTP server ([how, per client](docs/clients.md)) and start the sign-in from the client. The stand-in sign-in page accepts whatever address is typed, with no password:
+
+- `alice@example.com` is in the `sre` group and gets every tool of both servers except `delete_*`.
+- Any other address of `example.com` gets `echo`, `add` and `whoami`.
+- An address of another domain is refused.
+
+Then see who called what, and with which upstream credential:
+
+```sh
+docker compose exec mcpwho mcpwho audit report /var/lib/mcpwho/audit.jsonl
+```
+
+The ports are published on `127.0.0.1` only, because the stand-in signs in anyone. [`compose.yaml`](compose.yaml) and [`examples/compose/mcpwho.yaml`](examples/compose/mcpwho.yaml) are the two files involved; the second is a working starting point for a configuration of your own.
+
 ## Install
 
 | | |
@@ -65,6 +88,8 @@ There are larger MCP gateways: agentgateway (a Linux Foundation project), IBM Co
 | Container | `docker pull ghcr.io/gmaique/mcpwho` (linux/amd64 and linux/arm64) |
 | Binary | Linux, macOS and Windows, on the [releases page](https://github.com/gmaique/mcpwho/releases), with checksums |
 | From source | `go install github.com/gmaique/mcpwho/cmd/mcpwho@latest`, with Go 1.25 or newer |
+
+Then `mcpwho init` asks for the address, who may sign in and the MCP servers, and writes a configuration that loads; see [Configuration](#configuration).
 
 The Homebrew package also installs the example configurations, under `$(brew --prefix)/share/mcpwho`. `brew trust` is what Homebrew 7 asks for before it loads a formula from a tap that is not its own; on an older Homebrew, leave that step out.
 
@@ -112,13 +137,13 @@ bin/mcpwho audit report demo-audit.jsonl
 
 `token mint` signs with the HS256 secret in the example configuration. It exists so the proxy can be tried without an identity provider. With a real one, set `auth.jwks_url` and drop `static_keys`; `token mint` then refuses to run.
 
-To put it in front of a real server, copy [`mcpwho.example.yaml`](mcpwho.example.yaml), which documents every key, and run `mcpwho serve --config mcpwho.yaml`. Or run the published image:
+To put it in front of a real server, run `mcpwho init` (or copy [`mcpwho.example.yaml`](mcpwho.example.yaml), which documents every key) and then `mcpwho serve --config mcpwho.yaml`. Or run the published image:
 
 ```sh
 docker run --rm -p 8080:8080 -v "$PWD/mcpwho.yaml:/etc/mcpwho/mcpwho.yaml:ro" ghcr.io/gmaique/mcpwho
 ```
 
-The container runs as a non-root user, so `audit.path` must point at a volume that user can write.
+The container runs as a non-root user. Its working directory, `/var/lib/mcpwho`, is writable by that user, and a named volume mounted there keeps the audit log and `login.state_file` across restarts. A bind mount from the host has to be writable by uid 65532.
 
 ## Sign-in with Google
 
@@ -435,6 +460,15 @@ A policy denial is HTTP 200 with a JSON-RPC error on purpose: a 403 would look l
 Duplicate object keys, and member names that differ from the expected ones only by letter case, are rejected. The proxy decides policy on its reading of the body and the upstream parses the same bytes with a different parser; a body like `{"name":"read","name":"delete"}` must not be read one way here and another way there.
 
 ## Configuration
+
+`mcpwho init` writes a starting file: sign-in with Google, one entry per MCP server, the single address when there is more than one server, the audit log and a policy that lets everyone who may sign in call every tool except `delete_*`. It asks for what its flags leave out and never asks for a secret; the file refers to environment variables, and the command ends by listing them, the redirect URI to register with Google and the addresses to give to clients. It refuses to overwrite a file.
+
+```sh
+mcpwho init          # asks
+mcpwho init --public-url https://mcp.example.com --allow example.com \
+  --upstream grafana=https://grafana.internal/mcp,GRAFANA_MCP_TOKEN \
+  --upstream docs=https://docs.internal/mcp
+```
 
 [`mcpwho.example.yaml`](mcpwho.example.yaml) is the full reference with comments. Unknown keys are rejected at startup. `${NAME}` is replaced from the environment in `secret`, `bearer_token` and `headers` values, and nowhere else.
 
@@ -770,6 +804,7 @@ Beyond CI, these were verified by hand with real clients and servers:
 | Sign-in in a browser | Chromium, against the stand-in identity provider | Approval, denial, an account outside the allowed domain, no Content-Security-Policy violation on the redirects |
 | Sign-in from an MCP client | OAuth client of the official Python SDK (`mcp` 2.4.0) | Authorization server discovery, client registration, PKCE, token exchange, then calls; two people with different rights saw different tool lists |
 | One address for several servers | Two servers built with the official Python SDK (1.30.0 and 2.4.0), clients of both versions | Merged tool list, calls to both servers, progress notifications, policy denials; the 2.4.0 client probes with `server/discover` and falls back to `initialize` |
+| The Compose file | `docker compose up --build`, then the OAuth client of the official Python SDK (`mcp` 2.4.0) at the single address | Sign-in across the container boundary (browser-facing and container-facing addresses of the identity provider), 10 tools for one person and 6 for another, a denied call, the audit report read inside the container, the log intact after a restart |
 | Google's endpoints | Google's published discovery document and signing keys | The default endpoints match and the keys load |
 
 Not covered yet, and good first contributions if you try them:
@@ -782,6 +817,16 @@ Not covered yet, and good first contributions if you try them:
 - Credential rotation against a real service's rate limiting.
 - Tools that use `x-mcp-header` and `Mcp-Param-*` against a real SDK server.
 - Load, and more than one replica.
+
+### What it adds to a call
+
+`BenchmarkToolsCall` in `internal/proxy` sends the same `tools/call` straight to an upstream and through mcpwho in front of it, one request at a time over a kept-alive loopback connection. On an Apple M3 Pro the direct call took about 0.08 ms and the call through mcpwho about 0.29 ms, so the proxy added about 0.2 ms. That covers verifying an ES256 access token, evaluating policy and a rate limit, signing an ES256 identity assertion, the second HTTP hop, inspecting the response, and hashing and writing the audit record (without `audit.sync`).
+
+```sh
+go test ./internal/proxy -run '^$' -bench ToolsCall -benchtime 5s
+```
+
+It is one client with no concurrency, so it is a figure for latency and not for throughput.
 
 ## Related projects
 
@@ -820,7 +865,8 @@ internal/config       YAML configuration
 internal/app          wiring and server lifecycle
 internal/cli          commands
 internal/testserver   fake MCP server used by tests and the demo
-examples/             demo configuration, script and fake server binary
+examples/             demo configurations, script, fake MCP server and fake sign-in
+compose.yaml          the one-command trial
 ```
 
 ## License

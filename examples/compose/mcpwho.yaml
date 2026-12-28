@@ -1,0 +1,67 @@
+# The configuration compose.yaml runs: sign-in, groups, a credential pool and
+# the aggregate address, with stand-ins for Google (examples/fakeidp) and for
+# the MCP server (examples/fakemcp). See "Try it in one command" in the
+# README. Not a production configuration: the public URL is plain http and
+# the stand-in signs in anyone.
+
+listen: ":18080"
+public_url: http://localhost:18080
+
+login:
+  client_id: fake-client
+  client_secret: fake-secret
+  allowed_domains: [example.com]
+  # Kept in the volume, so a restart does not sign everybody out.
+  state_file: /var/lib/mcpwho/state.json
+  endpoints:
+    # Opened by your browser, so it is the address published on the host.
+    authorization_url: http://localhost:19102/auth
+    # Called by mcpwho itself, so they are addresses inside the Compose network.
+    token_url: http://fakeidp:19102/token
+    jwks_url: http://fakeidp:19102/certs
+
+auth:
+  required_scopes: [mcp:call]
+  scopes_supported: [mcp:call]
+
+upstreams:
+  - name: demo
+    prefix: /mcp/demo
+    url: http://fakemcp:19101/mcp
+    headers:
+      Authorization: Bearer demo-upstream-token
+    # Both entries are the same account here; a real pool has one per account.
+    credentials:
+      - name: account-a
+        headers: {X-Account: a}
+      - name: account-b
+        headers: {X-Account: b}
+
+  # A second upstream, so the aggregate below has two to join. It is the
+  # same fake server under another name.
+  - name: sandbox
+    prefix: /mcp/sandbox
+    url: http://fakemcp:19101/mcp
+    headers:
+      Authorization: Bearer demo-upstream-token
+
+# One address and one sign-in for both: http://localhost:18080/mcp, where the
+# tools are demo__echo, sandbox__echo and so on.
+aggregate:
+  prefix: /mcp
+
+audit:
+  path: /var/lib/mcpwho/audit.jsonl
+
+policy:
+  default: deny
+  groups:
+    sre: [alice@example.com]
+    staff: ["*@example.com"]
+  rules:
+    - groups: [sre]
+      allow: ["*"]
+    - groups: [staff]
+      allow: [echo, add, whoami]
+    - agents: ["*"]
+      deny: ["delete_*"]

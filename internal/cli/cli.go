@@ -28,11 +28,15 @@ var Version = "dev"
 const usage = `mcpwho - identity-attributing reverse proxy for MCP servers
 
 Usage:
+  mcpwho init [--output FILE] [--public-url URL] [--allow DOMAIN|EMAIL]... [--upstream NAME=URL[,TOKEN_ENV_VAR]]...
   mcpwho serve --config FILE
   mcpwho audit verify FILE [--expect-head HASH] [--expect-records N]
   mcpwho audit report FILE [--agent GLOB] [--user GLOB] [--tool GLOB] [--since DURATION|RFC3339]
   mcpwho token mint --config FILE --agent ID --user ID [--upstream NAME] [--actor ID]... [--scope "a b"] [--ttl 10m]
   mcpwho version
+
+"init" writes a starting configuration and asks for whatever the flags leave
+out. It never asks for a secret: the file refers to environment variables.
 
 "token mint" signs with an HS256 static key from the config. It exists for
 local trials and tests; production tokens come from your authorization server.
@@ -40,12 +44,19 @@ local trials and tests; production tokens come from your authorization server.
 
 // Run executes the command line and returns the process exit code.
 func Run(args []string, stdout, stderr io.Writer) int {
+	return RunWithInput(args, os.Stdin, stdout, stderr)
+}
+
+// RunWithInput is Run with the source of interactive answers made explicit.
+func RunWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprint(stderr, usage)
 		return 2
 	}
 	var err error
 	switch args[0] {
+	case "init":
+		err = initCommand(args[1:], stdin, stdout, stderr)
 	case "serve":
 		err = serve(args[1:], stderr)
 	case "audit":

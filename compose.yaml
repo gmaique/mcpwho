@@ -1,0 +1,41 @@
+# mcpwho with sign-in on one machine, nothing to install but Docker:
+#
+#   docker compose up --build
+#
+# then add http://localhost:18080/mcp to an MCP client as an HTTP server and
+# sign in as alice@example.com. See "Try it in one command" in the README.
+#
+# The MCP server and the sign-in page are stand-ins from examples/. The
+# sign-in accepts whatever address is typed, with no password, so every port
+# is published on 127.0.0.1 only. Do not expose this file's services.
+
+services:
+  mcpwho:
+    build: .
+    command: ["serve", "--config", "/etc/mcpwho/mcpwho.yaml"]
+    ports:
+      - "127.0.0.1:18080:18080"
+    volumes:
+      - ./examples/compose/mcpwho.yaml:/etc/mcpwho/mcpwho.yaml:ro
+      - state:/var/lib/mcpwho
+    depends_on: [fakemcp, fakeidp]
+
+  # Stand-in for an MCP server: tools echo, add, whoami, delete_record and a
+  # few that fail or stream.
+  fakemcp:
+    build:
+      context: .
+      target: fakes
+    command: ["fakemcp", "--listen", ":19101", "--bearer", "demo-upstream-token"]
+
+  # Stand-in for Google. Published because your browser has to open it.
+  fakeidp:
+    build:
+      context: .
+      target: fakes
+    command: ["fakeidp", "--listen", ":19102"]
+    ports:
+      - "127.0.0.1:19102:19102"
+
+volumes:
+  state:
